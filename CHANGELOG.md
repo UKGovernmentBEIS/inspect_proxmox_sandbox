@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: on a Windows guest, `exec` could return the command's exit code with empty stdout and stderr, or exit code 137 for a command that was still running. The guest agent keeps a finished process's status until it is read, `exec` did not read its cleanup command's status, and Windows reuses process IDs, so a later command could be answered with the earlier process's status. `exec` now reads the cleanup's status, and checks the status it gets against the exit-code file before reading output.
+
 ## 0.13.1
 
 - Fix: an EC2 Proxmox host launched with instance metadata disabled no longer hangs at boot waiting for DHCPv6, and no longer keeps the AMI build instance's root password. A host that cannot regenerate its root password now deletes `/root/root-password`, locks root's password and does not start `pveproxy`. Rebuild the AMI to pick this up. New hosts carry contract `aisi5`, and their `pve-qemu-kvm` is `11.1.3-1+aisi5` with the same patches as `+aisi4`.

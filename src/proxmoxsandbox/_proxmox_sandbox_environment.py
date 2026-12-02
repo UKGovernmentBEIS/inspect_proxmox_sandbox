@@ -7,7 +7,17 @@ import shlex
 import time
 from logging import INFO, NOTSET, getLogger
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, Generator, List, Tuple, Type, Union
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Tuple,
+    Type,
+    Union,
+)
 
 import httpx
 import tenacity
@@ -795,6 +805,15 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             if exec_status is None:  # tenacity only returns a non-None result
                 raise RuntimeError("exec-status poll returned without a status")
 
+            written_returncode: int | None = None
+            if is_windows:
+                # Before anything else is taken from the status or the files:
+                # the status may be an earlier process's, and the wrapper writes
+                # the exit code last, so once it is there the output is complete.
+                exec_status, written_returncode = await self._windows_exit(
+                    tmp_start, exec_response_pid, exec_status, wait_for_exec
+                )
+
             if exec_status.err_data is not None:
                 # QGA stderr comes from the wrapper; command stderr is in its file.
                 exec_response = ExecResult(
@@ -807,15 +826,19 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                 # TODO: consider reading all files at once?
                 stdout = await self._read_exec_output(f"{tmp_start}script.stdout")
                 stderr = await self._read_exec_output(f"{tmp_start}script.stderr")
-                try:
-                    returncode = await self._read_return_code(tmp_start)
+                if not is_windows:
+                    try:
+                        written_returncode = await self._read_return_code(tmp_start)
+                    except ReturnCodeNotWritten:
+                        pass
+                if written_returncode is not None:
                     exec_response = ExecResult(
-                        success=returncode == 0,
-                        returncode=returncode,
+                        success=written_returncode == 0,
+                        returncode=written_returncode,
                         stdout=stdout,
                         stderr=stderr,
                     )
-                except ReturnCodeNotWritten:
+                else:
                     # exec exited but the wrapper never wrote its returncode file:
                     # it was killed before completion.
                     signal_num = exec_status.signal
@@ -844,13 +867,14 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                         stderr=f"{stderr}\n{killed_note}" if stderr else killed_note,
                     )
 
-            # cleanup - we don't need to wait for the result of this
             if is_windows:
-                await self.agent_commands.exec_command(
+                cleanup_pid = await self.agent_commands.exec_command(
                     vm_id=self.vm_id,
                     command=["cmd.exe", "/c", f'del /f /q "{tmp_start}*" 2>nul'],
                 )
+                await self._discard_exec_status(cleanup_pid)
             else:
+                # cleanup - we don't need to wait for the result of this
                 await self.agent_commands.exec_command(
                     vm_id=self.vm_id,
                     command=["sh", "-c", f"rm -f {tmp_start}*"],
@@ -897,6 +921,75 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
 
         return exec_response
 
+    async def _windows_exit(
+        self,
+        tmp_start: str,
+        pid: int,
+        exec_status: ExecStatus,
+        wait_for_exec: Callable[[int, int], Awaitable[ExecStatus | None]],
+    ) -> tuple[ExecStatus, int | None]:
+        """The command's own exit status and its exit code (None if not written).
+
+        The agent keeps a finished process's status until it is read, and Windows
+        reuses pids, so the first "exited" for a new command can be an earlier
+        process's. The agent forgets a status once it has reported it as exited:
+        if it still answers for the pid after that, the first answer was not ours.
+        """
+        assert self.vm_id is not None
+        for _ in range(self._MAX_EARLIER_STATUSES):
+            try:
+                return exec_status, await self._read_return_code_once(tmp_start)
+            except ReturnCodeNotWritten:
+                later = await self.agent_commands.exec_status_if_known(self.vm_id, pid)
+            if later is None:
+                break
+            self.logger.debug(
+                f"VM {self.vm_id} pid {pid}: discarded a status left by an earlier "
+                f"process with the same pid"
+            )
+            if later.exited != 1:
+                waited = await wait_for_exec(self.vm_id, pid)
+                if waited is None:  # tenacity only returns a non-None result
+                    raise RuntimeError("exec-status poll returned without a status")
+                later = waited
+            exec_status = later
+        # The status is the wrapper's own: it has exited, with or without
+        # writing an exit code.
+        try:
+            return exec_status, await self._read_return_code(tmp_start)
+        except ReturnCodeNotWritten:
+            return exec_status, None
+
+    # An agent that reports "exited" for a pid however often it is asked must not
+    # keep exec asking. Honest leftovers are a handful: one per earlier process
+    # with this pid whose status was not read.
+    _MAX_EARLIER_STATUSES = 16
+
+    @tenacity.retry(
+        wait=tenacity.wait_exponential(multiplier=0.1, max=1, exp_base=1.3),
+        stop=tenacity.stop_after_delay(10),
+        retry=tenacity.retry_if_result(lambda exited: not exited),
+        retry_error_callback=lambda _: False,
+    )
+    async def _exec_status_read(self, pid: int) -> bool:
+        assert self.vm_id is not None
+        status = await self.agent_commands.exec_status_if_known(self.vm_id, pid)
+        return status is None or status.exited == 1
+
+    async def _discard_exec_status(self, pid: int) -> None:
+        """Read a finished process's status so the agent forgets its pid.
+
+        On Windows the pid is reused, and an unread status is then reported for
+        the next command that gets it.
+        """
+        try:
+            read = await self._exec_status_read(pid)
+        except httpx.HTTPError as ex:  # _windows_exit copes with a leftover
+            self.logger.debug(f"VM {self.vm_id} pid {pid}: status not read: {ex!r}")
+            return
+        if not read:
+            self.logger.debug(f"VM {self.vm_id} pid {pid}: still running after 10s")
+
     _RETURNCODE_RE = re.compile(r"-?\d{1,10}")
 
     @tenacity.retry(
@@ -906,6 +999,9 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
         reraise=True,
     )
     async def _read_return_code(self, tmp_start) -> int:
+        return await self._read_return_code_once(tmp_start)
+
+    async def _read_return_code_once(self, tmp_start) -> int:
         raw, _truncated = await self.agent_commands.read_file_capped_or_blank(
             vm_id=self.vm_id,
             filepath=f"{tmp_start}script.returncode",
