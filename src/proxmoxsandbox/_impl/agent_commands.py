@@ -205,27 +205,37 @@ class AgentCommands:
             return parse_guest(ExecReturn, vm_id, "exec", raw).pid
 
     async def read_file_capped(
-        self, vm_id: int, filepath: str, count: int
+        self, vm_id: int, filepath: str, count: int, ping_first: bool = False
     ) -> Tuple[bytes, bool]:
-        """Retried decode=0 read of up to `count` bytes; returns (data, truncated)."""
+        """Retried decode=0 read of up to `count` bytes; returns (data, truncated).
+
+        `ping_first` sends an agent ping ahead of each attempt.
+        """
+
+        async def read() -> Tuple[bytes, bool]:
+            if ping_first:
+                await self.async_proxmox.request(
+                    "POST", f"/nodes/{self.node}/qemu/{vm_id}/agent/ping"
+                )
+            return await self.async_proxmox.read_file_capped(
+                self.node, vm_id, filepath, count
+            )
+
         with trace_action(
             self.logger,
             self.TRACE_NAME,
             f"read_file_capped {vm_id=} {filepath=} {count=}",
         ):
             return await self._retry_on_qga_error(
-                f"read_file_capped vm={vm_id} {filepath}",
-                lambda: self.async_proxmox.read_file_capped(
-                    self.node, vm_id, filepath, count
-                ),
+                f"read_file_capped vm={vm_id} {filepath}", read
             )
 
     async def read_file_capped_or_blank(
-        self, vm_id: int, filepath: str, count: int
+        self, vm_id: int, filepath: str, count: int, ping_first: bool = False
     ) -> Tuple[bytes, bool]:
         """Like read_file_capped but returns (b"", False) for a missing file."""
         try:
-            return await self.read_file_capped(vm_id, filepath, count)
+            return await self.read_file_capped(vm_id, filepath, count, ping_first)
         except httpx.HTTPStatusError as e:
             msg = str(e).casefold()
             if e.response.status_code == 500 and (
