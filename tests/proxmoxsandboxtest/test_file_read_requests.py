@@ -3,6 +3,7 @@
 import httpx
 import pytest
 
+from proxmoxsandbox._impl.agent_commands import AgentCommands
 from proxmoxsandbox._impl.async_proxmox import AsyncProxmoxAPI
 
 
@@ -32,6 +33,8 @@ class _Peer:
             return httpx.Response(
                 200, json={"data": {"content": "aGk=", "truncated": False}}
             )
+        if path.endswith("/agent/ping"):
+            return httpx.Response(200, json={"data": {}})
         return httpx.Response(404, json={"data": None})
 
 
@@ -82,3 +85,12 @@ async def test_file_read_logs_in_again_when_the_ticket_is_rejected(peer: _Peer):
         "version",
         "file-read",
     ]
+
+
+async def test_ping_first_sends_an_agent_ping_ahead_of_the_read(peer: _Peer):
+    api = _api()
+    await api.read_file_capped("n", 1, "/f", 16)
+    peer.requests.clear()
+    agent = AgentCommands(api, "n")
+    assert await agent.read_file_capped(1, "/f", 16, ping_first=True) == (b"hi", False)
+    assert peer.requests == ["ping", "file-read"]
