@@ -67,6 +67,10 @@ _PVE_FILE_READ_MAX = 16 * 1024**2
 _PVE_FILE_READ_MAX_STR = "16 MiB"
 
 
+def _is_sharing_violation(exc: httpx.HTTPStatusError) -> bool:
+    return "being used by another process" in str(exc).casefold()
+
+
 def _split_chunks(
     data: bytes, size: int = _WRITE_CHUNK_SIZE
 ) -> Tuple[List[bytes], int]:
@@ -978,6 +982,36 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             else:
                 raise ex
 
+    # A leaked handle stays open until the agent restarts, so each further name
+    # is only tried once.
+    _TEMP_FILE_NAMES = 4
+
+    async def _write_temp_file(self, file: str, contents: str | bytes) -> str:
+        """Write a file whose name is ours to choose; return the name written.
+
+        Windows only in practice. When the agent times out opening a file it can
+        still have opened it, and nothing then closes that handle: the retry is
+        refused with a sharing violation for as long as the agent runs. The
+        write goes to another name next to the first instead.
+        """
+        for attempt in range(self._TEMP_FILE_NAMES):
+            name = file
+            if attempt:
+                # cmd.exe only runs a script whose name ends in .bat
+                stem, is_bat = (
+                    (file[:-4], True) if file.endswith(".bat") else (file, False)
+                )
+                name = f"{stem}.r{attempt}.bat" if is_bat else f"{file}.r{attempt}"
+            try:
+                await self._write_file_only(name, contents)
+                return name
+            except httpx.HTTPStatusError as ex:
+                if not _is_sharing_violation(ex):
+                    raise
+                self.logger.debug(f"VM {self.vm_id}: {name} is held open; renaming")
+                last = ex
+        raise last
+
     async def _upload_exec_script(
         self, script_path: str, script: str, is_windows: bool
     ) -> List[str]:
@@ -999,17 +1033,16 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             return launch
 
         if len(data) <= _WRITE_CHUNK_SIZE:
-            await self._write_file_only(script_path, data)
-            return launch
+            return [*launch[:-1], await self._write_temp_file(script_path, data)]
 
         chunks, width = _split_chunks(data)
-        for i, chunk in enumerate(chunks):
-            await self._write_file_only(f"{script_path}.part{i:0{width}d}", chunk)
+        part_files = [
+            await self._write_temp_file(f"{script_path}.part{i:0{width}d}", chunk)
+            for i, chunk in enumerate(chunks)
+        ]
 
         if is_windows:
-            parts = "+".join(
-                f'"{script_path}.part{i:0{width}d}"' for i in range(len(chunks))
-            )
+            parts = "+".join(f'"{part_file}"' for part_file in part_files)
             return [
                 "cmd.exe",
                 "/c",
@@ -1153,26 +1186,45 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                 await self.exec(cmd=["mkdir", "-p", "--", temp_dir])
 
             # Write chunks to temp files with zero-padded numbers
-            for i, chunk in enumerate(chunks):
-                if is_windows:
-                    chunk_file = f"{temp_dir}\\chunk_{i:0{padding_width}d}"
-                else:
-                    chunk_file = f"{temp_dir}/chunk_{i:0{padding_width}d}"
-                await self._write_file_only(chunk_file, chunk)
+            sep = "\\" if is_windows else "/"
+            chunk_files = [
+                await self._write_temp_file(
+                    f"{temp_dir}{sep}chunk_{i:0{padding_width}d}", chunk
+                )
+                for i, chunk in enumerate(chunks)
+            ]
 
             if is_windows:
-                # Batch script to combine chunks using copy /b
-                combine_script = f'@echo off\r\ndel /f /q "{file}" 2>nul\r\n'
-                for i in range(len(chunks)):
-                    chunk_file = f"{temp_dir}\\chunk_{i:0{padding_width}d}"
-                    if i == 0:
-                        combine_script += f'copy /b "{chunk_file}" "{file}"\r\n'
-                    else:
-                        combine_script += (
-                            f'copy /b "{file}"+"{chunk_file}" "{file}"\r\n'
-                        )
+                # The chunk names go in a file, not in the script: a script
+                # that lists them passes PVE's 61440-character limit on a write
+                # at a few hundred chunks.
+                names = "".join(
+                    f"{PureWindowsPath(chunk_file).name}\r\n"
+                    for chunk_file in chunk_files
+                )
+                if len(names) > _WRITE_CHUNK_SIZE:
+                    raise IOError(
+                        f"write_file: {len(chunks)} chunks is more than the "
+                        f"Windows combine step can list"
+                    )
+                list_path = await self._write_temp_file(
+                    f"{temp_dir}\\chunks.txt", names
+                )
+                # copy /b appends one chunk per pass; the size check catches a
+                # chunk that did not arrive whole.
+                combine_script = (
+                    "@echo off\r\n"
+                    f'del /f /q "{file}" 2>nul\r\n'
+                    f'type nul > "{file}"\r\n'
+                    f'for /F "usebackq delims=" %%f in ("{list_path}") do (\r\n'
+                    f'  copy /b "{file}"+"{temp_dir}\\%%f" "{file}" >nul'
+                    " || exit /b 1\r\n"
+                    ")\r\n"
+                    f'for %%A in ("{file}") do '
+                    f"if not %%~zA=={len(content_bytes)} exit /b 1\r\n"
+                )
                 combine_script_path = f"{temp_dir}\\combine.bat"
-                combine_cmd = ["cmd.exe", "/c", combine_script_path]
+                combine_launcher = ["cmd.exe", "/c"]
             else:
                 # The destination and chunk dir are caller-chosen paths pasted
                 # into a script sh runs in the guest, so they must be quoted or a
@@ -1190,10 +1242,12 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                     f'[ "$(wc -c < "$target")" -eq {len(content_bytes)} ]\n'
                 )
                 combine_script_path = f"{temp_dir}/combine.sh"
-                combine_cmd = ["sh", combine_script_path]
+                combine_launcher = ["sh"]
 
-            await self._write_file_only(combine_script_path, combine_script)
-            result = await self.exec(cmd=combine_cmd)
+            combine_script_path = await self._write_temp_file(
+                combine_script_path, combine_script
+            )
+            result = await self.exec(cmd=[*combine_launcher, combine_script_path])
             if not result.success:
                 raise IOError(
                     f"write_file: combining chunks into {file} failed "

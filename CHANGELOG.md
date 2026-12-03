@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix: on a Windows guest, a large `write_file`, or an `exec`, could fail with `The process cannot access the file because it is being used by another process` after a transient guest-agent error. The agent can time out on opening a temporary file and still hold it open, which refuses the retry; the retry now writes under another name.
+- Fix: on a Windows guest, `write_file` of roughly 9 MiB or more (less for a long destination path) failed with `value may only be 61440 characters long`, because the script that joins the chunks listed every chunk. A failed join is now reported, and the joined file's size is checked.
+
 ## 0.13.1
 
 - Fix: an EC2 Proxmox host launched with instance metadata disabled no longer hangs at boot waiting for DHCPv6, and no longer keeps the AMI build instance's root password. A host that cannot regenerate its root password now deletes `/root/root-password`, locks root's password and does not start `pveproxy`. Rebuild the AMI to pick this up. New hosts carry contract `aisi5`, and their `pve-qemu-kvm` is `11.1.3-1+aisi5` with the same patches as `+aisi4`.
