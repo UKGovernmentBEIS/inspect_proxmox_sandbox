@@ -539,9 +539,9 @@ The `os_type` field determines how commands are executed inside the VM. Windows 
 
 ## Running as another user
 
-Without `user`, `exec`, `read_file` and `write_file` act as root, the user the guest agent runs as.
+`exec`, `read_file` and `write_file` act as root unless you pass `user`.
 
-On Linux guests, `user` needs `su` in the guest. `exec` takes a user name; `read_file` and `write_file` take a name or a uid, and raise `SandboxUserUnsupportedError` if the guest has no such user.
+On Linux guests, `user` needs `su` in the guest. `read_file` and `write_file` also accept a uid.
 
 On Windows guests, `read_file` and `write_file` with a `user` raise `SandboxUserUnsupportedError`, and `exec` ignores `user`.
 

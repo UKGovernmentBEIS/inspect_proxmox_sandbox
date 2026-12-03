@@ -68,11 +68,8 @@ _PVE_FILE_READ_MAX = 16 * 1024**2
 _PVE_FILE_READ_MAX_STR = "16 MiB"
 
 # read_file/write_file with a `user` run these as root: `sh -c SCRIPT sh USER
-# COMMAND`. `su` drops to USER only for COMMAND, the one step that touches the
-# caller's path, so the kernel applies that user's permissions to it (through
-# symlinks too). No `-l`, and `-s /bin/sh`: a login shell would run the user's
-# profile, change directory, and refuse an account whose shell is nologin.
-# `id -un` accepts a name or a uid.
+# COMMAND`. Only COMMAND runs as USER. Not `su -l`: a login shell runs the
+# user's profile, changes directory and refuses an account whose shell is nologin.
 _NO_SU_RC = 95
 _NO_SUCH_USER_RC = 96
 _AS_USER_PRELUDE = (
@@ -80,8 +77,8 @@ _AS_USER_PRELUDE = (
     f'name=$(id -un -- "$1" 2>/dev/null) || exit {_NO_SUCH_USER_RC}\n'
 )
 _WRITE_AS_USER_SCRIPT = _AS_USER_PRELUDE + 'exec su -s /bin/sh "$name" -c "$2"\n'
-# The output lands in a file only root can read or replace, and its path is
-# printed. Not exec()'s stdout: that is decoded as text and capped lower.
+# Output goes to a root-only temp file, and the script prints its path.
+# exec()'s stdout won't do: it is decoded as text and has a lower size cap.
 _READ_AS_USER_SCRIPT = _AS_USER_PRELUDE + (
     "out=$(mktemp) || exit 1\n"
     'su -s /bin/sh "$name" -c "$2" >"$out" && printf %s "$out" && exit 0\n'
