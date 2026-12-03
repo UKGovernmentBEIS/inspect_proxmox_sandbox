@@ -77,6 +77,13 @@ export PROXMOX_WINDOWS_TEMPLATE_TAG=<your-tag>
 
 With this set, tests in `test_proxmox_sandbox_agent_commands.py` will run for both Linux and Windows.
 
+The Windows VM is cloned with `uefi_boot=True` and the template's own NICs (see
+`_get_os_config` in `tests/proxmoxsandboxtest/conftest.py`). The template therefore
+has to boot with UEFI, and each bridge its NICs use has to exist on the host: a
+clone whose bridge is missing fails to start with `bridge '...' does not exist`. For
+a BIOS-boot template, or one whose bridge the host does not have, change that
+`VmConfig` locally to `uefi_boot=False` and `nics=()`.
+
 ### Egress lockdown test
 
 `test_egress_lockdown_e2e.py` is skipped unless `PROXMOX_EGRESS_LOCKDOWN_ENABLED`
