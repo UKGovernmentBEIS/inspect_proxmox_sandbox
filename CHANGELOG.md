@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Fix: on a Windows guest, `exec` no longer returns empty output, or exit code 137, for a command that was given a process ID used before
-- Fix: on a Windows guest, an `exec` whose status read was lost no longer waits out its whole allowance
+- Fix `exec` on a Windows guest sometimes returning empty stdout and stderr, or exit code 137, for a command that ran normally
+- Fix `exec` on a Windows guest waiting out its whole timeout allowance after a lost guest-agent reply
 
 ## 0.13.1
 
