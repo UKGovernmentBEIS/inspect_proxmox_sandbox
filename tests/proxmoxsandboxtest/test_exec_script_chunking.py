@@ -110,11 +110,11 @@ async def test_large_script_chunked_and_reassembled(
     assert b"".join(c.args[1] for c in env._write_file_only.await_args_list) == data
 
     if is_windows:
-        parts = "+".join(f'"{p}"' for p in expected_paths)
+        parts = "+".join(expected_paths)
         assert launch == [
             "cmd.exe",
             "/c",
-            f'copy /b {parts} "{script_path}" >nul && "{script_path}"',
+            f"copy /b {parts} {script_path} >nul && {script_path}",
         ]
     else:
         assert launch == [
