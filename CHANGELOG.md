@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fix: on a Windows guest, a large `write_file` failed, either with `The process cannot access the file because it is being used by another process` after a transient guest-agent error, or from roughly 9 MiB with `value may only be 61440 characters long`. A temporary file the agent still holds open is now written under another name (this also covers `exec`'s wrapper script), and the chunks are joined in one or two passes by a script that fits in one agent write, reports a failed join and checks the joined file's size.
+- Fix: a large `write_file` to a Windows guest no longer fails on a file the guest agent left open, or on a join script over PVE's 61440-character limit
 
 ## 0.13.1
 
