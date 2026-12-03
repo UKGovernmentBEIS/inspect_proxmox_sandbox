@@ -114,23 +114,30 @@ async def test_another_agent_error_is_not_renamed_around():
         await _env(_Refuses())._write_temp_file(f"{TEMP}chunk_3", b"x")
 
 
-async def test_the_combine_step_lists_the_chunks_that_were_written():
+def _combine_script(agent: _Agent) -> str:
+    (path,) = (path for path in agent.written if path.endswith("combine.bat"))
+    return agent.written[path].decode()
+
+
+async def test_the_combine_step_joins_the_chunks_that_were_written():
     agent = _Agent(held_open=lambda filepath: filepath.endswith("chunk_1"))
-    env = _env(agent)
-    await env.write_file(f"{TEMP}big.bin", b"x" * (2 * _WRITE_CHUNK_SIZE + 1))
-
-    (list_path,) = (path for path in agent.written if path.endswith("chunks.txt"))
-    assert agent.written[list_path] == b"chunk_0\r\nchunk_1.r1\r\nchunk_2\r\n"
-    (script_path,) = (path for path in agent.written if path.endswith("combine.bat"))
-    script = agent.written[script_path].decode()
-    assert f'in ("{list_path}")' in script
-    assert f"=={2 * _WRITE_CHUNK_SIZE + 1} " in script
+    size = 2 * _WRITE_CHUNK_SIZE + 1
+    await _env(agent).write_file(f"{TEMP}big.bin", b"x" * size)
+    script = _combine_script(agent)
+    assert 'copy /b chunk_0+chunk_1.r1+chunk_2 "%T%" >nul || exit /b 1' in script
+    assert f"if not %%~zA=={size} exit /b 1" in script
 
 
-async def test_the_combine_script_fits_in_one_write_for_a_100_mib_file():
+async def test_a_100_mib_file_is_joined_in_two_passes_by_a_script_that_fits():
     agent = _Agent()
     await _env(agent).write_file(f"{TEMP}big.bin", bytes(100 * 1024 * 1024))
-    for name in ("combine.bat", "chunks.txt"):
-        (path,) = (path for path in agent.written if path.endswith(name))
-        # PVE's limit on the base64 `content` of one agent file-write
-        assert len(base64.b64encode(agent.written[path])) <= 61440
+    script = _combine_script(agent)
+    # PVE's limit on the base64 `content` of one agent file-write
+    assert len(base64.b64encode(script.encode())) <= 61440
+    # cmd.exe's limit on a command line
+    assert max(len(line) for line in script.splitlines()) < 8191
+    copies = [line for line in script.splitlines() if line.startswith("copy /b")]
+    assert len(copies) == 8
+    assert copies[-1].startswith("copy /b join0_0+join0_1+")
+    sources = [name for line in copies[:-1] for name in line.split()[2].split("+")]
+    assert sources == [f"chunk_{i:04d}" for i in range(2560)]

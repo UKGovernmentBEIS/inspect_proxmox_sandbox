@@ -71,6 +71,49 @@ def _is_sharing_violation(exc: httpx.HTTPStatusError) -> bool:
     return "being used by another process" in str(exc).casefold()
 
 
+# cmd.exe reads at most 8191 characters of a command line
+_COMBINE_NAMES_PER_COPY = 400
+
+
+def _windows_combine_script(
+    file: str, temp_dir: str, chunk_names: List[str], size: int
+) -> str:
+    """Batch script that joins the chunks in `temp_dir` into `file`.
+
+    Each copy reads every source once. Appending a chunk at a time with
+    `copy /b file+chunk file` rewrites the file per chunk: 5 GB of writes for a
+    20 MB file, which starved the guest agent for over a minute. Names are
+    relative to `temp_dir` so that 400 fit on a line; the destination is made
+    absolute first because it may be relative to the directory exec starts in.
+    """
+
+    def copies(names: List[str], prefix: str) -> tuple[List[str], List[str]]:
+        lines: List[str] = []
+        outputs: List[str] = []
+        for start in range(0, len(names), _COMBINE_NAMES_PER_COPY):
+            output = f"{prefix}{len(outputs)}"
+            sources = "+".join(names[start : start + _COMBINE_NAMES_PER_COPY])
+            lines.append(f"copy /b {sources} {output} >nul || exit /b 1")
+            outputs.append(output)
+        return lines, outputs
+
+    lines = [
+        "@echo off",
+        f'for %%T in ("{file}") do set "T=%%~fT"',
+        f'pushd "{temp_dir}" || exit /b 1',
+        'del /f /q "%T%" 2>nul',
+    ]
+    names, level = chunk_names, 0
+    while len(names) > _COMBINE_NAMES_PER_COPY:
+        level_lines, names = copies(names, f"join{level}_")
+        lines += level_lines
+        level += 1
+    lines.append(f'copy /b {"+".join(names)} "%T%" >nul || exit /b 1')
+    # A chunk that did not arrive whole
+    lines.append(f'for %%A in ("%T%") do if not %%~zA=={size} exit /b 1')
+    return "\r\n".join(lines) + "\r\n"
+
+
 def _split_chunks(
     data: bytes, size: int = _WRITE_CHUNK_SIZE
 ) -> Tuple[List[bytes], int]:
@@ -1195,34 +1238,17 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             ]
 
             if is_windows:
-                # The chunk names go in a file, not in the script: a script
-                # that lists them passes PVE's 61440-character limit on a write
-                # at a few hundred chunks.
-                names = "".join(
-                    f"{PureWindowsPath(chunk_file).name}\r\n"
-                    for chunk_file in chunk_files
+                combine_script = _windows_combine_script(
+                    file,
+                    temp_dir,
+                    [PureWindowsPath(chunk_file).name for chunk_file in chunk_files],
+                    len(content_bytes),
                 )
-                if len(names) > _WRITE_CHUNK_SIZE:
+                if len(combine_script) > _WRITE_CHUNK_SIZE:
                     raise IOError(
                         f"write_file: {len(chunks)} chunks is more than the "
                         f"Windows combine step can list"
                     )
-                list_path = await self._write_temp_file(
-                    f"{temp_dir}\\chunks.txt", names
-                )
-                # copy /b appends one chunk per pass; the size check catches a
-                # chunk that did not arrive whole.
-                combine_script = (
-                    "@echo off\r\n"
-                    f'del /f /q "{file}" 2>nul\r\n'
-                    f'type nul > "{file}"\r\n'
-                    f'for /F "usebackq delims=" %%f in ("{list_path}") do (\r\n'
-                    f'  copy /b "{file}"+"{temp_dir}\\%%f" "{file}" >nul'
-                    " || exit /b 1\r\n"
-                    ")\r\n"
-                    f'for %%A in ("{file}") do '
-                    f"if not %%~zA=={len(content_bytes)} exit /b 1\r\n"
-                )
                 combine_script_path = f"{temp_dir}\\combine.bat"
                 combine_launcher = ["cmd.exe", "/c"]
             else:

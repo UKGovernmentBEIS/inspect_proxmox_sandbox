@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Fix: on a Windows guest, a large `write_file`, or an `exec`, could fail with `The process cannot access the file because it is being used by another process` after a transient guest-agent error. The agent can time out on opening a temporary file and still hold it open, which refuses the retry; the retry now writes under another name.
-- Fix: on a Windows guest, `write_file` of roughly 9 MiB or more (less for a long destination path) failed with `value may only be 61440 characters long`, because the script that joins the chunks listed every chunk. A failed join is now reported, and the joined file's size is checked.
+- Fix: on a Windows guest, `write_file` of roughly 9 MiB or more (less for a long destination path) failed with `value may only be 61440 characters long`, because the script that joins the chunks listed every chunk. The chunks are now joined in one or two passes where each chunk used to rewrite the whole file, a failed join is reported, and the joined file's size is checked.
 
 ## 0.13.1
 
