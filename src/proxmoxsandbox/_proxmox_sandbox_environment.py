@@ -197,6 +197,12 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
         # SIGTERM.
         return f"timeout -k {_IN_GUEST_KILL_GRACE}s {timeout}s "
 
+    def _ping_before_read(self) -> bool:
+        # On Windows exec-status can report a command as exited while it still
+        # holds its output files. The ping's round trip is a delay that lets
+        # more of those reads succeed; it does not close the race.
+        return self._is_windows()
+
     def _is_windows(self) -> bool:
         """Check if this VM is running Windows based on os_type."""
         if self.os_type is None:
@@ -804,18 +810,17 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                     stderr=exec_status.err_data,
                 )
             else:
-                # TODO: consider reading all files at once?
-                stdout = await self._read_exec_output(f"{tmp_start}script.stdout")
-                stderr = await self._read_exec_output(f"{tmp_start}script.stderr")
-                try:
-                    returncode = await self._read_return_code(tmp_start)
+                stdout, stderr, written_returncode = await self._read_exec_results(
+                    tmp_start
+                )
+                if written_returncode is not None:
                     exec_response = ExecResult(
-                        success=returncode == 0,
-                        returncode=returncode,
+                        success=written_returncode == 0,
+                        returncode=written_returncode,
                         stdout=stdout,
                         stderr=stderr,
                     )
-                except ReturnCodeNotWritten:
+                else:
                     # exec exited but the wrapper never wrote its returncode file:
                     # it was killed before completion.
                     signal_num = exec_status.signal
@@ -913,6 +918,7 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                 SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
                 _PVE_FILE_READ_MAX,
             ),
+            ping_first=self._ping_before_read(),
         )
         text = raw.decode("utf-8", errors="replace").strip()
         if not text:
@@ -926,6 +932,41 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             )
         return int(text)
 
+    async def _read_exec_results(self, tmp_start: str) -> tuple[str, str, int | None]:
+        """Read stdout, stderr and the exit code (None if it was not written)."""
+
+        async def returncode() -> int | None:
+            try:
+                return await self._read_return_code(tmp_start)
+            except ReturnCodeNotWritten:
+                return None
+
+        stdout_path = f"{tmp_start}script.stdout"
+        stderr_path = f"{tmp_start}script.stderr"
+        if self._is_windows():
+            # One at a time: overlapping agent commands on Windows time out, get
+            # each other's replies ("got wrong command id") and can leave the
+            # agent not answering.
+            return (
+                await self._read_exec_output(stdout_path),
+                await self._read_exec_output(stderr_path),
+                await returncode(),
+            )
+        # Concurrently: QGA round trips dominate exec latency
+        reads = (
+            asyncio.create_task(self._read_exec_output(stdout_path)),
+            asyncio.create_task(self._read_exec_output(stderr_path)),
+            asyncio.create_task(returncode()),
+        )
+        try:
+            # In this order, so a stdout failure is reported first and at once
+            return (await reads[0], await reads[1], await reads[2])
+        finally:
+            # Left pending, a read would keep retrying against the agent
+            for read in reads:
+                read.cancel()
+            await asyncio.gather(*reads, return_exceptions=True)
+
     async def _read_exec_output(self, filepath: str) -> str:
         # decode=0 gives raw bytes; decode UTF-8 errors="replace" (output is
         # arbitrary bytes). Oversized output is flagged via `truncated`.
@@ -935,6 +976,7 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             vm_id=self.vm_id,
             filepath=filepath,
             count=cap,
+            ping_first=self._ping_before_read(),
         )
         text = raw.decode("utf-8", errors="replace")
         if truncated:
@@ -1234,6 +1276,7 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                 vm_id=self.vm_id,
                 filepath=file,
                 count=cap,
+                ping_first=self._ping_before_read(),
             )
         except httpx.HTTPStatusError as ex:
             if "Agent error" in str(ex):
