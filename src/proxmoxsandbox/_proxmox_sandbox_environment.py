@@ -936,11 +936,17 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
         if it still answers for the pid after that, the first answer was not ours.
         """
         assert self.vm_id is not None
+        returncode: int | None = None
         for _ in range(self._MAX_EARLIER_STATUSES):
             try:
-                return exec_status, await self._read_return_code_once(tmp_start)
+                returncode = await self._read_return_code_once(tmp_start)
             except ReturnCodeNotWritten:
-                later = await self.agent_commands.exec_status_if_known(self.vm_id, pid)
+                pass
+            # A status with stderr is returned in place of the files, so it is
+            # checked even when the exit code is there.
+            if returncode is not None and exec_status.err_data is None:
+                return exec_status, returncode
+            later = await self.agent_commands.exec_status_if_known(self.vm_id, pid)
             if later is None:
                 break
             self.logger.debug(
@@ -955,6 +961,8 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             exec_status = later
         # The status is the wrapper's own: it has exited, with or without
         # writing an exit code.
+        if returncode is not None:
+            return exec_status, returncode
         try:
             return exec_status, await self._read_return_code(tmp_start)
         except ReturnCodeNotWritten:

@@ -18,10 +18,17 @@ class _Agent:
 
     `records[pid]` is what the agent holds for that pid, oldest first. The
     command's result files appear when the last record for the wrapper's pid has
-    been reported as exited, which is when the command itself has finished.
+    been reported as exited, which is when the command itself has finished, or
+    from the start with `already_finished`.
     """
 
-    def __init__(self, wrapper_records: list[ExecStatus], writes_exit_code=True):
+    def __init__(
+        self,
+        wrapper_records: list[ExecStatus],
+        writes_exit_code=True,
+        already_finished=False,
+    ):
+        self.already_finished = already_finished
         self.records = {
             WRAPPER_PID: wrapper_records,
             CLEANUP_PID: [ExecStatus(exited=1, exitcode=0)],
@@ -51,7 +58,7 @@ class _Agent:
     async def read_file_capped_or_blank(self, vm_id: int, filepath: str, count: int):
         stream = filepath.rsplit(".", 1)[-1]
         self.reads.append(stream)
-        if self.records[WRAPPER_PID]:
+        if self.records[WRAPPER_PID] and not self.already_finished:
             return (b"", False)  # the command still has its files open
         if stream == "returncode":
             return (b"3" if self.writes_exit_code else b"", False)
@@ -105,6 +112,13 @@ async def test_several_earlier_statuses_for_the_same_pid_are_discarded():
     agent = _Agent([STALE, STALE, STALE, OURS_EXITED])
     result = await _env(agent).exec(["cmd", "/c", "echo hi"], timeout=5)
     assert (result.stdout, result.returncode) == ("hi\n", 3)
+
+
+async def test_an_earlier_status_with_stderr_is_discarded_when_the_command_is_done():
+    earlier = ExecStatus.model_validate({"exited": 1, "err-data": "not ours"})
+    agent = _Agent([earlier, OURS_EXITED], already_finished=True)
+    result = await _env(agent).exec(["cmd", "/c", "echo hi"], timeout=5)
+    assert (result.stdout, result.stderr, result.returncode) == ("hi\n", "", 3)
 
 
 async def test_output_is_read_after_the_exit_code():

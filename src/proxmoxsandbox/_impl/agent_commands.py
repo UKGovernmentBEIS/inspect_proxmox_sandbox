@@ -53,9 +53,11 @@ def _is_pid_gone(exc: httpx.HTTPStatusError) -> bool:
     was read (the agent discards a finished process's output after one read),
     so this reliably means "it completed". The agent renders the message as
     e.g. "Agent error: PID ld does not exist" (the id is a stray %ld), so we
-    match on the stable "does not exist" rather than the pid.
+    match on the stable "does not exist" rather than the pid. The Windows agent
+    says "Agent error: Invalid parameter 'pid'".
     """
-    return "does not exist" in str(exc).casefold()
+    message = str(exc).casefold()
+    return "does not exist" in message or "invalid parameter 'pid'" in message
 
 
 def is_transient_qga_error(exc: Exception) -> bool:

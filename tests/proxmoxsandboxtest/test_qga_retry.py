@@ -103,6 +103,7 @@ def test_permanent_errors_are_not_retryable(exc):
 
 def test_is_pid_gone():
     assert _is_pid_gone(_PID_GONE) is True
+    assert _is_pid_gone(_http_error(500, "Agent error: Invalid parameter 'pid'"))
     assert _is_pid_gone(_http_error(500, "got timeout")) is False
 
 
