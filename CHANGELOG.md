@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fix: a large `write_file` to a Windows guest no longer fails on a file the guest agent left open, or on a join script over PVE's 61440-character limit
+- Fix a large `write_file` to a Windows guest failing with `being used by another process` or `value may only be 61440 characters long`
 
 ## 0.13.1
 
