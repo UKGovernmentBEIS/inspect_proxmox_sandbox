@@ -53,9 +53,11 @@ def _is_pid_gone(exc: httpx.HTTPStatusError) -> bool:
     was read (the agent discards a finished process's output after one read),
     so this reliably means "it completed". The agent renders the message as
     e.g. "Agent error: PID ld does not exist" (the id is a stray %ld), so we
-    match on the stable "does not exist" rather than the pid.
+    match on the stable "does not exist" rather than the pid. The Windows agent
+    says "Agent error: Invalid parameter 'pid'".
     """
-    return "does not exist" in str(exc).casefold()
+    message = str(exc).casefold()
+    return "does not exist" in message or "invalid parameter 'pid'" in message
 
 
 def is_transient_qga_error(exc: Exception) -> bool:
@@ -139,6 +141,17 @@ class AgentCommands:
         # before exit, so a gone PID just means "finished" - report exited and
         # let exec() read the results from disk. This makes the call idempotent
         # and freely retryable.
+        status = await self.exec_status_if_known(vm_id, pid)
+        if status is None:
+            self.logger.warning(
+                f"exec-status vm={vm_id} pid={pid}: PID gone, assuming the "
+                f"process finished and reading its results from disk"
+            )
+            return ExecStatus(exited=1)
+        return status
+
+    async def exec_status_if_known(self, vm_id: int, pid: int) -> ExecStatus | None:
+        """The agent's status for `pid`, or None if it has no record of it."""
         if type(pid) is not int or pid <= 0:
             # Belt and braces: exec_command only hands out validated pids.
             raise ValueError(f"refusing to query exec-status for pid {pid!r}")
@@ -150,11 +163,7 @@ class AgentCommands:
             )
         except httpx.HTTPStatusError as e:
             if _is_pid_gone(e):
-                self.logger.warning(
-                    f"exec-status vm={vm_id} pid={pid}: PID gone, assuming the "
-                    f"process finished and reading its results from disk"
-                )
-                return ExecStatus(exited=1)
+                return None
             raise
         return parse_guest(ExecStatus, vm_id, "exec-status", raw)
 
