@@ -846,9 +846,12 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
 
             # cleanup - we don't need to wait for the result of this
             if is_windows:
+                # Unquoted: the Windows agent backslash-escapes a double quote
+                # inside an argument, and cmd.exe then fails the command.
+                # tmp_start is ours and has nothing in it that needs quoting.
                 await self.agent_commands.exec_command(
                     vm_id=self.vm_id,
-                    command=["cmd.exe", "/c", f'del /f /q "{tmp_start}*" 2>nul'],
+                    command=["cmd.exe", "/c", f"del /f /q {tmp_start}* 2>nul"],
                 )
             else:
                 await self.agent_commands.exec_command(
@@ -1007,13 +1010,14 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
             await self._write_file_only(f"{script_path}.part{i:0{width}d}", chunk)
 
         if is_windows:
+            # Unquoted, as for exec's cleanup: script_path is under tmp_start
             parts = "+".join(
-                f'"{script_path}.part{i:0{width}d}"' for i in range(len(chunks))
+                f"{script_path}.part{i:0{width}d}" for i in range(len(chunks))
             )
             return [
                 "cmd.exe",
                 "/c",
-                f'copy /b {parts} "{script_path}" >nul && "{script_path}"',
+                f"copy /b {parts} {script_path} >nul && {script_path}",
             ]
         # Reassembly stays inline in the launched command rather than reusing
         # write_file's combine: that combine runs via self.exec (+ an
