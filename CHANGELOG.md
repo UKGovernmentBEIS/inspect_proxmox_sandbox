@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Fix: on a Windows guest, `exec` could return the command's exit code with empty stdout and stderr, or exit code 137 for a command that was still running. The guest agent keeps a finished process's status until it is read, `exec` did not read its cleanup command's status, and Windows reuses process IDs, so a later command could be answered with the earlier process's status. `exec` now reads the cleanup's status, and checks the status it gets against the exit-code file before reading output.
-- Fix: on a Windows guest, an `exec` whose status read was lost, or whose command killed its own wrapper, no longer waits out its whole allowance. The Windows guest agent reports a forgotten process ID as `Invalid parameter 'pid'`, which was retried as a transient error.
+- Fix: on a Windows guest, `exec` no longer returns empty output, or exit code 137, for a command that was given a process ID used before
+- Fix: on a Windows guest, an `exec` whose status read was lost no longer waits out its whole allowance
 
 ## 0.13.1
 
