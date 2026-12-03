@@ -18,6 +18,7 @@ from inspect_ai.util import (
     SandboxEnvironment,
     SandboxEnvironmentConfigType,
     SandboxEnvironmentLimits,
+    SandboxUserUnsupportedError,
     concurrency,
     sandboxenv,
     trace_action,
@@ -65,6 +66,29 @@ _IN_GUEST_KILL_GRACE = 5
 # read (override_max_exec_output_size), which used to 400 on each poll.
 _PVE_FILE_READ_MAX = 16 * 1024**2
 _PVE_FILE_READ_MAX_STR = "16 MiB"
+
+# read_file/write_file with a `user` run these as root: `sh -c SCRIPT sh USER
+# COMMAND`. `su` drops to USER only for COMMAND, the one step that touches the
+# caller's path, so the kernel applies that user's permissions to it (through
+# symlinks too). No `-l`, and `-s /bin/sh`: a login shell would run the user's
+# profile, change directory, and refuse an account whose shell is nologin.
+# `id -un` accepts a name or a uid.
+_NO_SU_RC = 95
+_NO_SUCH_USER_RC = 96
+_AS_USER_PRELUDE = (
+    f"command -v su >/dev/null 2>&1 || exit {_NO_SU_RC}\n"
+    f'name=$(id -un -- "$1" 2>/dev/null) || exit {_NO_SUCH_USER_RC}\n'
+)
+_WRITE_AS_USER_SCRIPT = _AS_USER_PRELUDE + 'exec su -s /bin/sh "$name" -c "$2"\n'
+# The output lands in a file only root can read or replace, and its path is
+# printed. Not exec()'s stdout: that is decoded as text and capped lower.
+_READ_AS_USER_SCRIPT = _AS_USER_PRELUDE + (
+    "out=$(mktemp) || exit 1\n"
+    'su -s /bin/sh "$name" -c "$2" >"$out" && printf %s "$out" && exit 0\n'
+    "rc=$?\n"
+    'rm -f -- "$out"\n'
+    'exit "$rc"\n'
+)
 
 
 def _split_chunks(
@@ -1091,10 +1115,95 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                 )
                 return False
 
+    def _raise_for_as_user_failure(
+        self, result: ExecResult[str], file: str, user: str
+    ) -> None:
+        if result.returncode == _NO_SUCH_USER_RC:
+            raise SandboxUserUnsupportedError(
+                f"User {user!r} does not exist on VM {self.vm_id}."
+            )
+        if result.returncode == _NO_SU_RC:
+            raise SandboxUserUnsupportedError(
+                f"Cannot read or write files as user {user!r} on VM {self.vm_id}: "
+                "`su` is not installed."
+            )
+        stderr = result.stderr.casefold()
+        if "permission denied" in stderr:
+            raise PermissionError(errno.EACCES, "Permission denied", file)
+        if "no such file or directory" in stderr:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", file)
+        if "is a directory" in stderr:
+            raise IsADirectoryError(errno.EISDIR, "Is a directory", file)
+        raise IOError(
+            f"File operation on {file} as user {user!r} failed on VM {self.vm_id} "
+            f"(returncode={result.returncode}): stderr={result.stderr!r}"
+        )
+
+    def _require_file_user_support(self, user: str) -> None:
+        if self._is_windows():
+            raise SandboxUserUnsupportedError(
+                f"Cannot read or write files as user {user!r} on VM {self.vm_id}: "
+                "not supported on Windows guests."
+            )
+
+    async def _write_file_as_user(
+        self, file: str, contents: str | bytes, user: str
+    ) -> None:
+        self._require_file_user_support(user)
+        parent = Path(file).parent.as_posix()
+        # LC_ALL=C: _raise_for_as_user_failure matches on the error text.
+        command = (
+            f"export LC_ALL=C; mkdir -p -- {shlex.quote(parent)} "
+            f"&& cat > {shlex.quote(file)}"
+        )
+        result = await self.exec(
+            cmd=["sh", "-c", _WRITE_AS_USER_SCRIPT, "sh", user, command],
+            input=contents,
+        )
+        if not result.success:
+            self._raise_for_as_user_failure(result, file, user)
+
+    async def _read_file_as_user(
+        self, file: str, user: str, cap: int
+    ) -> Tuple[bytes, bool]:
+        """Read up to `cap` bytes of `file` as `user`; return (data, truncated)."""
+        self._require_file_user_support(user)
+        # One byte over the cap, so the staged copy is truncated on read exactly
+        # when the file is over the cap.
+        command = f"LC_ALL=C exec head -c {cap + 1} -- {shlex.quote(file)}"
+        result = await self.exec(
+            cmd=["sh", "-c", _READ_AS_USER_SCRIPT, "sh", user, command]
+        )
+        if not result.success:
+            self._raise_for_as_user_failure(result, file, user)
+        staged = result.stdout
+        try:
+            return await self.agent_commands.read_file_capped(
+                vm_id=self.vm_id, filepath=staged, count=cap
+            )
+        finally:
+            try:
+                # No need to wait for the result of this.
+                await self.agent_commands.exec_command(
+                    vm_id=self.vm_id, command=["rm", "-f", "--", staged]
+                )
+            except GuestAgentTamperError:
+                raise
+            except Exception as ex:
+                self.logger.warning(
+                    "Temporary-file cleanup on VM %s failed: %s", self.vm_id, ex
+                )
+
     @override
-    async def write_file(self, file: str, contents: str | bytes) -> None:
+    async def write_file(
+        self, file: str, contents: str | bytes, *, user: str | None = None
+    ) -> None:
         # Writes contents to file, handling large files by splitting them into chunks
         # and recombining using cat (Linux) or copy /b (Windows).
+
+        if user is not None:
+            await self._write_file_as_user(file, contents, user)
+            return
 
         is_windows = self._is_windows()
 
@@ -1218,7 +1327,9 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
                 )
 
     @override
-    async def read_file(self, file: str, text: bool = True) -> Union[str | bytes]:  # type: ignore
+    async def read_file(  # type: ignore
+        self, file: str, text: bool = True, *, user: str | None = None
+    ) -> Union[str | bytes]:
         """Read a file from the sandbox environment.
 
         File size is limited to 16 MiB - this is a limitation of proxmox.
@@ -1230,11 +1341,14 @@ class ProxmoxSandboxEnvironment(SandboxEnvironment):
         # Inspect limit, never above that.
         cap = min(SandboxEnvironmentLimits.MAX_READ_FILE_SIZE, _PVE_FILE_READ_MAX)
         try:
-            data_bytes, truncated = await self.agent_commands.read_file_capped(
-                vm_id=self.vm_id,
-                filepath=file,
-                count=cap,
-            )
+            if user is not None:
+                data_bytes, truncated = await self._read_file_as_user(file, user, cap)
+            else:
+                data_bytes, truncated = await self.agent_commands.read_file_capped(
+                    vm_id=self.vm_id,
+                    filepath=file,
+                    count=cap,
+                )
         except httpx.HTTPStatusError as ex:
             if "Agent error" in str(ex):
                 ex_str = str(ex)

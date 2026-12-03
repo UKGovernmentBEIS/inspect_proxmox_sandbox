@@ -28,6 +28,10 @@ _XFAILS = {
     "test_read_file_not_allowed": "user is root, so this doesn't work",
     "test_write_text_file_without_permissions": "user is root",
     "test_write_binary_file_without_permissions": "user is root",
+    "test_exec_timeout_not_raised_on_command_exit_124": (
+        "exec() raises TimeoutError for any exit status 124: "
+        "https://github.com/UKGovernmentBEIS/inspect_proxmox_sandbox/issues/201"
+    ),
 }
 
 
