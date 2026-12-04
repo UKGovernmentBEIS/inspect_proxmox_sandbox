@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.2
+
+- Security: an EC2 Proxmox host now regenerates its ticket-signing key, CSRF secret and cluster CA on first boot of each launch, so hosts from one AMI no longer share them. Before this, root on one host could forge a `root@pam` ticket that any sibling host from the same AMI accepted, bypassing the per-launch root password. A host that cannot regenerate the signing key does not start `pveproxy`. Rebuild the AMI to pick this up. New hosts carry contract `aisi6`, and their `pve-qemu-kvm` is `11.1.3-1+aisi6` with the same patches as `+aisi5`.
+
 ## 0.13.1
 
 - Fix: an EC2 Proxmox host launched with instance metadata disabled no longer hangs at boot waiting for DHCPv6, and no longer keeps the AMI build instance's root password. A host that cannot regenerate its root password now deletes `/root/root-password`, locks root's password and does not start `pveproxy`. Rebuild the AMI to pick this up. New hosts carry contract `aisi5`, and their `pve-qemu-kvm` is `11.1.3-1+aisi5` with the same patches as `+aisi4`.
