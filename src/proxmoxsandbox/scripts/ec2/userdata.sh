@@ -320,31 +320,26 @@ FIXUP_HOSTNAME_UNIT
 cat > /usr/local/bin/proxmox-ami-fixup-certs.sh << 'FIXUP_CERTS'
 #!/bin/bash
 set -euo pipefail
-# Regenerate the ticket-signing key, CSRF secret and cluster CA so hosts launched
-# from one AMI don't share them. Keyed on the EC2 instance-id like the password
-# fixup (from DMI, not IMDS, which may be disabled); fail closed, so a host that
-# cannot regenerate the key does not serve the API with the shared one.
+# Regenerate the ticket-signing key, CSRF secret and cluster CA so hosts from one
+# AMI don't share them. New-instance detection and fail-closed as the password fixup.
 CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)
 SAVED_ID=$(cat /root/.last-certs-instance-id 2>/dev/null || true)
 if [ "$CURRENT_ID" != "$SAVED_ID" ]; then
     BEFORE=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
-    # Delete authkey.pub.old too: Proxmox accepts backdated tickets signed with the
-    # previous key for 2h after a rotation, so leaving it keeps the shared key usable.
+    # Delete authkey.pub.old too: backdated tickets signed with it are accepted for 2h.
     rm -f /etc/pve/priv/authkey.key /etc/pve/authkey.pub /etc/pve/authkey.pub.old \
           /etc/pve/pve-www.key \
           /etc/pve/priv/pve-root-ca.key /etc/pve/pve-root-ca.pem /etc/pve/pve-root-ca.srl \
           /etc/pve/local/pve-ssl.key /etc/pve/local/pve-ssl.pem
     pvecm updatecerts --force
     AFTER=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
-    # updatecerts can give up waiting and still exit 0, so check the key actually
-    # changed and no previous-key file came back rather than trust the exit code.
+    # updatecerts can exit 0 without regenerating, so verify the key changed.
     if [ -z "$AFTER" ] || [ "$AFTER" = "$BEFORE" ] || [ -e /etc/pve/authkey.pub.old ]; then
         echo "ERROR: signing key was not regenerated" >&2
         exit 1
     fi
     echo "$CURRENT_ID" > /root/.last-certs-instance-id
 else
-    # Same instance rebooting: just refresh the node TLS cert for the current IP.
     pvecm updatecerts --force
 fi
 FIXUP_CERTS
@@ -354,8 +349,7 @@ cat > /etc/systemd/system/proxmox-ami-fixup-certs.service << 'FIXUP_CERTS_UNIT'
 [Unit]
 Description=Regenerate Proxmox SSL certs and per-host secrets on a new instance
 After=pve-cluster.service
-# Before pvestatd too: it rotates the signing key and would store the AMI's
-# public key as authkey.pub.old if it ran while the files were missing.
+# Before pvestatd too: else it stores the AMI's key as authkey.pub.old.
 Before=pvestatd.service pvedaemon.service pveproxy.service
 
 [Service]
