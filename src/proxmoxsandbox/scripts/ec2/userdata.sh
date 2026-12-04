@@ -320,12 +320,10 @@ FIXUP_HOSTNAME_UNIT
 cat > /usr/local/bin/proxmox-ami-fixup-certs.sh << 'FIXUP_CERTS'
 #!/bin/bash
 set -euo pipefail
-# The AMI is a snapshot of an installed Proxmox, so every host launched from it
-# shares its ticket-signing key, CSRF secret and cluster CA. Root on one host could
-# forge a root@pam ticket any sibling host accepts, bypassing the per-launch root
-# password, so a fresh instance regenerates them. Keyed on the EC2 instance-id like
-# the password fixup (from DMI, not IMDS, which may be disabled); fail closed, so a
-# host that cannot regenerate the key does not serve the API with the shared one.
+# Regenerate the ticket-signing key, CSRF secret and cluster CA so hosts launched
+# from one AMI don't share them. Keyed on the EC2 instance-id like the password
+# fixup (from DMI, not IMDS, which may be disabled); fail closed, so a host that
+# cannot regenerate the key does not serve the API with the shared one.
 CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)
 SAVED_ID=$(cat /root/.last-certs-instance-id 2>/dev/null || true)
 if [ "$CURRENT_ID" != "$SAVED_ID" ]; then
