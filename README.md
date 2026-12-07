@@ -541,6 +541,8 @@ The `os_type` field determines how commands are executed inside the VM. Windows 
 
 `exec`, `read_file` and `write_file` act as root unless you pass `user`.
 
+`user` is a convenience, not a security boundary. The guest agent runs as root, and the provider does not guarantee that a process running as one user in a VM can't affect what these calls return for another. Put data that must stay separate in separate VMs.
+
 On Linux guests, `user` needs `su` in the guest. `read_file` and `write_file` also accept a uid.
 
 On Windows guests, `read_file` and `write_file` with a `user` raise `SandboxUserUnsupportedError`, and `exec` ignores `user`.
