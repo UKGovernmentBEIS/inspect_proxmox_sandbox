@@ -537,6 +537,16 @@ headless too — its template display setting is overridden to `none`.
 
 The `os_type` field determines how commands are executed inside the VM. Windows types (any value starting with `w`) use batch scripts instead of shell scripts. The QEMU guest agent channel on Windows is less reliable than on Linux, so transient errors are automatically retried.
 
+## Running as another user
+
+`exec`, `read_file` and `write_file` act as root unless you pass `user`.
+
+`user` is a convenience, not a security boundary. The guest agent runs as root, and the provider does not guarantee that a process running as one user in a VM can't affect what these calls return for another. Put data that must stay separate in separate VMs.
+
+On Linux guests, `user` needs `su` in the guest. `read_file` and `write_file` also accept a uid.
+
+On Windows guests, `read_file` and `write_file` with a `user` raise `SandboxUserUnsupportedError`, and `exec` ignores `user`.
+
 ## Observing the VMs
 
 Note, if you are having problems, then setting Inspect's `sandbox_cleanup=False` will be helpful.

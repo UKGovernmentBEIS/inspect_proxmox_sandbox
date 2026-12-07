@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.0
+
+- **Breaking:** requires inspect_ai 0.3.286 or later, and so Python 3.11 or later
+- `read_file()` and `write_file()` accept the `user` argument inspect_ai 0.3.286 added, instead of raising `TypeError`. On a Linux guest the file is read or written with that user's permissions, and a file `write_file()` creates is owned by them. A user that does not exist in the guest, a guest without `su`, and a Windows guest raise `SandboxUserUnsupportedError`. Without `user`, both still act as root.
+
 ## 0.13.1
 
 - Fix: an EC2 Proxmox host launched with instance metadata disabled no longer hangs at boot waiting for DHCPv6, and no longer keeps the AMI build instance's root password. A host that cannot regenerate its root password now deletes `/root/root-password`, locks root's password and does not start `pveproxy`. Rebuild the AMI to pick this up. New hosts carry contract `aisi5`, and their `pve-qemu-kvm` is `11.1.3-1+aisi5` with the same patches as `+aisi4`.
