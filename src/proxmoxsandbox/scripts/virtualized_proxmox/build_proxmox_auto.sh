@@ -183,7 +183,7 @@ rm -f /etc/apt/sources.list.d/{pve-enterprise,ceph}.sources
 
 # install dnsmasq for SDN, and xterm so we can use the resize command in terminal windows
 apt update
-apt upgrade -y
+apt full-upgrade -y
 apt install -y dnsmasq xterm patch jq
 systemctl disable --now dnsmasq
 

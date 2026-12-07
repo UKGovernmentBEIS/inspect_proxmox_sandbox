@@ -3,7 +3,7 @@
 ## 0.13.2
 
 - Security: a Proxmox host now regenerates its ticket-signing key, CSRF secret and cluster CA on first boot, so EC2 hosts launched from one AMI, and VMs vended from one `build_proxmox_auto.sh` template, no longer share them. Before this, root on one host could forge a `root@pam` ticket that any sibling host from the same image accepted, bypassing the per-host root password. A host that cannot regenerate the signing key does not start `pveproxy`. Rebuild the AMI or the `proxmox-auto` template to pick this up. New hosts carry contract `aisi6`, and their `pve-qemu-kvm` is `11.1.3-1+aisi6` with the same patches as `+aisi5`.
-- Fix: `build_proxmox_auto.sh` installs from the Proxmox VE 9.1-1 ISO. The 9.0-1 ISO it used is no longer published, so the build failed at the download.
+- Fix: `build_proxmox_auto.sh` installs from the Proxmox VE 9.1-1 ISO. The 9.0-1 ISO it used is no longer published, so the build failed at the download. It also upgrades with `apt full-upgrade`, so the template ends up on the current Proxmox release, as EC2 hosts do, and not the ISO's.
 
 ## 0.13.1
 
