@@ -96,14 +96,28 @@ def test_password_fixup_fails_closed_without_instance_id(tmp_path: Path) -> None
     assert (tmp_path / "calls").read_text().split() == ["passwd", "-l", "root"]
 
 
-def test_certs_fixup_regenerates_secrets_before_signing_daemons() -> None:
-    # The AMI ships one ticket-signing key, CSRF secret and CA; a fresh host must
-    # replace them before any daemon that signs with or rotates the key runs.
-    userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
-    script = _extract_heredoc(userdata, "FIXUP_CERTS")
-    unit = _extract_heredoc(userdata, "FIXUP_CERTS_UNIT")
+# Each provisioner with the DMI file that tells one host from another: the EC2
+# instance-id, or the UUID virt-clone gives each clone of the template.
+CERTS_FIXUP_PROVISIONERS = [
+    (EC2_SCRIPTS / "userdata.sh", "/sys/devices/virtual/dmi/id/board_asset_tag"),
+    (VIRTUALIZED_SCRIPT, "/sys/devices/virtual/dmi/id/product_uuid"),
+]
+certs_fixup_provisioners = pytest.mark.parametrize(
+    ("provisioner", "host_id_file"), CERTS_FIXUP_PROVISIONERS
+)
 
-    assert "CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)" in script
+
+@certs_fixup_provisioners
+def test_certs_fixup_regenerates_secrets_before_signing_daemons(
+    provisioner: Path, host_id_file: str
+) -> None:
+    # The image ships one ticket-signing key, CSRF secret and CA; a fresh host must
+    # replace them before any daemon that signs with or rotates the key runs.
+    provisioning = provisioner.read_text()
+    script = _extract_heredoc(provisioning, "FIXUP_CERTS")
+    unit = _extract_heredoc(provisioning, "FIXUP_CERTS_UNIT")
+
+    assert f"CURRENT_ID=$(cat {host_id_file})" in script
     for f in (
         "/etc/pve/priv/authkey.key",
         "/etc/pve/authkey.pub",
@@ -117,14 +131,24 @@ def test_certs_fixup_regenerates_secrets_before_signing_daemons() -> None:
     daemons = {"pvestatd.service", "pvedaemon.service", "pveproxy.service"}
     assert daemons <= set(settings.get("Before", "").split())
     assert "pveproxy.service" in settings.get("RequiredBy", "").split()
+    name = Path(settings["ExecStart"]).stem
+    assert f"cat > /etc/systemd/system/{name}.service << 'FIXUP_CERTS_UNIT'" in (
+        provisioning
+    )
+    assert f"systemctl enable {name}.service" in provisioning
 
 
 def _run_certs_fixup(
-    tmp_path: Path, asset_tag: str, saved_id: str | None, pvecm_regenerates: bool
+    tmp_path: Path,
+    provisioner: Path,
+    host_id_file: str,
+    host_id: str,
+    saved_id: str | None,
+    pvecm_regenerates: bool,
 ) -> tuple[subprocess.CompletedProcess, Path, Path]:
-    script = _extract_heredoc((EC2_SCRIPTS / "userdata.sh").read_text(), "FIXUP_CERTS")
-    tag = tmp_path / "board_asset_tag"
-    tag.write_text(asset_tag + "\n")
+    script = _extract_heredoc(provisioner.read_text(), "FIXUP_CERTS")
+    tag = tmp_path / "host-id"
+    tag.write_text(host_id + "\n")
     pve = tmp_path / "etc-pve"
     (pve / "priv").mkdir(parents=True)
     (pve / "local").mkdir(parents=True)
@@ -135,7 +159,8 @@ def _run_certs_fixup(
     root.mkdir()
     if saved_id is not None:
         (root / ".last-certs-instance-id").write_text(saved_id + "\n")
-    script = script.replace("/sys/devices/virtual/dmi/id/board_asset_tag", str(tag))
+    assert host_id_file in script
+    script = script.replace(host_id_file, str(tag))
     script = script.replace("/etc/pve", str(pve)).replace("/root/", f"{root}/")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -165,9 +190,17 @@ def _run_certs_fixup(
     return result, pve, root
 
 
-def test_certs_fixup_regenerates_on_new_instance(tmp_path: Path) -> None:
+@certs_fixup_provisioners
+def test_certs_fixup_regenerates_on_new_instance(
+    tmp_path: Path, provisioner: Path, host_id_file: str
+) -> None:
     result, pve, root = _run_certs_fixup(
-        tmp_path, "i-new", saved_id="i-build", pvecm_regenerates=True
+        tmp_path,
+        provisioner,
+        host_id_file,
+        "i-new",
+        saved_id="i-build",
+        pvecm_regenerates=True,
     )
 
     assert result.returncode == 0, result.stderr
@@ -176,22 +209,38 @@ def test_certs_fixup_regenerates_on_new_instance(tmp_path: Path) -> None:
     assert (root / ".last-certs-instance-id").read_text().strip() == "i-new"
 
 
-def test_certs_fixup_fails_closed_when_key_not_regenerated(tmp_path: Path) -> None:
+@certs_fixup_provisioners
+def test_certs_fixup_fails_closed_when_key_not_regenerated(
+    tmp_path: Path, provisioner: Path, host_id_file: str
+) -> None:
     result, pve, root = _run_certs_fixup(
-        tmp_path, "i-new", saved_id="i-build", pvecm_regenerates=False
+        tmp_path,
+        provisioner,
+        host_id_file,
+        "i-new",
+        saved_id="i-build",
+        pvecm_regenerates=False,
     )
 
     assert result.returncode != 0
     # The marker is not stamped with the new id, so the next boot retries the regen
-    # instead of treating the host as already done with the AMI's shared key.
+    # instead of treating the host as already done with the image's shared key.
     assert (root / ".last-certs-instance-id").read_text().strip() != "i-new"
 
 
-def test_certs_fixup_leaves_secrets_on_same_instance(tmp_path: Path) -> None:
-    # A reboot of the same instance only refreshes the TLS cert; it must not churn
-    # the signing key, so authkey.pub.old (deleted only on a new launch) survives.
+@certs_fixup_provisioners
+def test_certs_fixup_leaves_secrets_on_same_instance(
+    tmp_path: Path, provisioner: Path, host_id_file: str
+) -> None:
+    # A reboot of the same host must not churn the signing key, so authkey.pub.old
+    # (deleted only on a new host) survives.
     result, pve, root = _run_certs_fixup(
-        tmp_path, "i-same", saved_id="i-same", pvecm_regenerates=True
+        tmp_path,
+        provisioner,
+        host_id_file,
+        "i-same",
+        saved_id="i-same",
+        pvecm_regenerates=True,
     )
 
     assert result.returncode == 0, result.stderr

@@ -13,7 +13,8 @@
 # e.g. 
 # ./vend.sh 1
 # The clones will be accessible on the host at ports 11001, 11002, etc.
-# Each clone will have a different root password, which is printed out by vend.sh.
+# Each clone will have a different root password, which is printed out by vend.sh,
+# and its own Proxmox ticket-signing key, CSRF secret and cluster CA.
 
 set -eu
 
@@ -532,7 +533,51 @@ Type=oneshot
 ExecStart=/bin/sh -c 'echo "egress lockdown failed: stopping and masking pveproxy/pvedaemon; see journalctl -u inspect-proxmox-egress-lockdown.service" >&2; systemctl mask --runtime pveproxy.service pvedaemon.service; systemctl stop pveproxy.service pvedaemon.service'
 EGRESS_LOCKDOWN_HALT_UNIT
 
+# NOTE: the regeneration matches the fixup-certs service in scripts/ec2/userdata.sh.
+cat > /usr/local/bin/inspect-proxmox-regenerate-host-secrets.sh << 'FIXUP_CERTS'
+#!/bin/bash
+set -euo pipefail
+# Regenerate the ticket-signing key, CSRF secret and cluster CA so clones of the
+# template don't share them. virt-clone gives each clone its own DMI UUID.
+CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/product_uuid)
+SAVED_ID=$(cat /root/.last-certs-instance-id 2>/dev/null || true)
+[ "$CURRENT_ID" != "$SAVED_ID" ] || exit 0
+BEFORE=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
+# Delete authkey.pub.old too: backdated tickets signed with it are accepted for 2h.
+rm -f /etc/pve/priv/authkey.key /etc/pve/authkey.pub /etc/pve/authkey.pub.old \
+      /etc/pve/pve-www.key \
+      /etc/pve/priv/pve-root-ca.key /etc/pve/pve-root-ca.pem /etc/pve/pve-root-ca.srl \
+      /etc/pve/local/pve-ssl.key /etc/pve/local/pve-ssl.pem
+pvecm updatecerts --force
+AFTER=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
+# updatecerts can exit 0 without regenerating, so verify the key changed.
+if [ -z "$AFTER" ] || [ "$AFTER" = "$BEFORE" ] || [ -e /etc/pve/authkey.pub.old ]; then
+    echo "ERROR: signing key was not regenerated" >&2
+    exit 1
+fi
+echo "$CURRENT_ID" > /root/.last-certs-instance-id
+FIXUP_CERTS
+chmod +x /usr/local/bin/inspect-proxmox-regenerate-host-secrets.sh
+
+cat > /etc/systemd/system/inspect-proxmox-regenerate-host-secrets.service << 'FIXUP_CERTS_UNIT'
+[Unit]
+Description=Regenerate Proxmox per-host secrets on a new clone of the template
+After=pve-cluster.service
+# Before pvestatd too: else it stores the template's key as authkey.pub.old.
+Before=pvestatd.service pvedaemon.service pveproxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/inspect-proxmox-regenerate-host-secrets.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=pveproxy.service
+FIXUP_CERTS_UNIT
+
 systemctl daemon-reload
+systemctl enable inspect-proxmox-regenerate-host-secrets.service
 systemctl enable inspect-proxmox-block-cloud-metadata.service
 systemctl enable inspect-proxmox-egress-lockdown.service
 systemctl enable inspect-proxmox-egress-lockdown.timer
@@ -571,7 +616,7 @@ RUN apt-get update && apt-get install -y \
 
 RUN mkdir -p /iso
 
-RUN wget -q -O /iso/proxmox.iso https://enterprise.proxmox.com/iso/proxmox-ve_9.0-1.iso
+RUN wget -q -O /iso/proxmox.iso https://enterprise.proxmox.com/iso/proxmox-ve_9.1-1.iso
 
 # Confusingly, although Proxmox 9 is based on trixie (Debian 13), this Docker build
 # must continue to use bookworm (Debian 12) because there are not yet any trixie proxmox packages.
