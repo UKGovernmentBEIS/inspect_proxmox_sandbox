@@ -93,8 +93,10 @@ aws ec2 run-instances --region "$REGION" \
 
 Boots in ~1 min, with SSM coming online ~1 min after that. Boot-time fixup
 services in the AMI regenerate the hostname and SSL certificates for the new
-private IP, and regenerate the root password on every fresh launch (detected
-by EC2 instance-id change). Read the password via SSM (the Proxmox web UI
+private IP, and on every fresh launch (detected by EC2 instance-id change)
+regenerate the root password and the Proxmox ticket-signing key, CSRF secret
+and cluster CA, so hosts launched from one AMI don't share them. Read the
+password via SSM (the Proxmox web UI
 login is `root` against the `Linux PAM` realm with this password):
 
 ```bash
