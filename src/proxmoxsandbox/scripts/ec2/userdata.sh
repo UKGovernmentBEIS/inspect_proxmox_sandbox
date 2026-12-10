@@ -40,6 +40,24 @@ for _ in $(seq 120); do
 done
 echo "SSM still busy after 10 min: $busy"
 WAITSSM
+# A false Installed from a cut-short install survives the reset below, so check dpkg too
+cat > /usr/local/sbin/check-ssm-packages << 'CHKSSM'
+#!/bin/bash
+rc=0
+for f in /var/lib/amazon/ssm/packages/*/installstate; do
+    [ -e "$f" ] || continue
+    p=$(basename "${f%/*}")
+    grep -qE '"state":8[,}]' "$f" || { echo "$p not Installed: $(cat "$f")"; rc=1; continue; }
+    case $p in
+        AmazonInspector2-InspectorSsmPluginLinux) d=inspectorssmplugin ;;
+        AmazonGuardDuty-RuntimeMonitoringSsmPlugin) d=amazon-guardduty-agent ;;
+        *) continue ;;
+    esac
+    [ "$(dpkg-query -W -f '${Status}' $d 2>/dev/null)" = "install ok installed" ] ||
+        { echo "$p recorded Installed, but dpkg lacks $d"; rc=1; }
+done
+exit $rc
+CHKSSM
 # First boot as a new instance: drop inherited SSM state and packages not Installed (8).
 # Instance-id from DMI, not IMDS or cloud-init, as the password fixup.
 cat > /usr/local/sbin/ssm-reset-inherited << 'SSMRESET'
@@ -54,7 +72,7 @@ for d in i-*; do [ "$d" = "$iid" ] || rm -rf "$d"; done
 for f in packages/*/installstate; do grep -qE '"state":8[,}]' "$f" || rm -rf "${f%/*}"; done
 echo "$iid" > /root/.last-ssm-instance-id
 SSMRESET
-chmod 755 /usr/local/sbin/wait-ssm-idle /usr/local/sbin/ssm-reset-inherited
+chmod 755 /usr/local/sbin/wait-ssm-idle /usr/local/sbin/check-ssm-packages /usr/local/sbin/ssm-reset-inherited
 cat > /etc/systemd/system/ssm-reset-inherited.service << 'SSMRESET_UNIT'
 [Unit]
 Description=Drop SSM agent state inherited from the AMI's build host
@@ -821,11 +839,12 @@ while IFS= read -r userid; do
     done
 done
 
+/usr/local/sbin/wait-ssm-idle
+/usr/local/sbin/check-ssm-packages || { echo "PROXMOX INSTALL FAILED: SSM packages"; exit 1; }
 echo "PROXMOX INSTALL COMPLETE: $(pveversion)"
 
 # Final reboot: pvenetcommit.service will promote interfaces.new -> interfaces
 # and ifreload will bring up vmbr0 cleanly before networking.service runs.
-/usr/local/sbin/wait-ssm-idle
 echo "Stage 2 complete. Rebooting to apply network config..."
 systemctl reboot
 STAGE2
