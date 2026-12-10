@@ -86,6 +86,37 @@ The QEMU guest agent channel on Windows drops ~5-7% of calls. `agent_commands.py
 - **Footguns**: warn about things that will break if changed carelessly
 - **Specific TODOs**: with enough context to act on without archaeology
 
+## Changelog (`CHANGELOG.md`)
+
+New work goes under the `## Unreleased` heading. An entry is read by a **user of the
+provider**: someone running `inspect eval` against Proxmox, writing a sandbox config or
+building a host. Write for them, not for a reviewer of the diff.
+
+- **Describe what the user experiences, not how it is implemented.** The mechanism
+  (event loops, guest-agent round trips, process IDs, retry classification) belongs in
+  the PR description.
+- **Keep what is actionable**: the symptom a fix removes (with its error text), new
+  config names, breaking-change migration steps, version requirements, host contract
+  bumps and whether hosts need rebuilding, public exception types.
+- **Cut the rest.** If a clause explains why the change is good or how it works, cut it.
+- **Don't churn existing entries.** Edit one only for accuracy or completeness.
+
+```
+# Mechanism the user can't act on:
+- Fix: run large storage uploads off the asyncio event loop again (in a worker thread,
+  while staying cancellable), so concurrent VM provisioning no longer starves the loop
+  and times out other Proxmox API calls with `ConnectTimeout`
+# The effect:
+- Fix `ConnectTimeout` on Proxmox API calls while several VMs are being provisioned
+```
+
+Length is earned when the user has to do something:
+
+```
+- **Breaking:** guest VMs no longer get nested virtualisation by default. Evals that
+  need it must set `VmConfig(nested_virt=True)`. Requires Proxmox VE 9.1 or later.
+```
+
 ## Performance Considerations
 
 - **VM Template Caching**: Templates are cached per Proxmox instance after first download — first run is slow
