@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.13.2
+
+- Security: a Proxmox host now regenerates its ticket-signing key, CSRF secret and cluster CA on first boot, so EC2 hosts launched from one AMI, and VMs vended from one `build_proxmox_auto.sh` template, no longer share them. Before this, root on one host could forge a `root@pam` ticket that any sibling host from the same image accepted, bypassing the per-host root password. A host that cannot regenerate the signing key does not start `pveproxy`. Rebuild the AMI or the `proxmox-auto` template to pick this up. New hosts carry contract `aisi6`, and their `pve-qemu-kvm` is `11.1.3-1+aisi6` with the same patches as `+aisi5`.
+- Fix: `build_proxmox_auto.sh` installs from the Proxmox VE 9.1-1 ISO. The 9.0-1 ISO it used is no longer published, so the build failed at the download. It also upgrades with `apt full-upgrade`, so the template ends up on the current Proxmox release, as EC2 hosts do, and not the ISO's.
+
+## 0.13.1
+
+- Fix: an EC2 Proxmox host launched with instance metadata disabled no longer hangs at boot waiting for DHCPv6, and no longer keeps the AMI build instance's root password. A host that cannot regenerate its root password now deletes `/root/root-password`, locks root's password and does not start `pveproxy`. Rebuild the AMI to pick this up. New hosts carry contract `aisi5`, and their `pve-qemu-kvm` is `11.1.3-1+aisi5` with the same patches as `+aisi4`.
+
+## 0.13.0
+
+- **Breaking:** guest VMs no longer get nested virtualisation by default. Evals that need it must set `VmConfig(nested_virt=True)`. Requires Proxmox VE 9.1 or later (qemu-server 9.0.27).
+- **Breaking:** `VmConfig.cpu` now applies to every VM. It was previously only used when importing an OVA for the first time; clones of built-in, cached OVA and `existing_vm_template_tag` templates kept the template's `cpu`. An `existing_vm_template_tag` VM with `cpu` unset now gets `host`. A `cpu` containing `flags=` is rejected.
+- Fix: a guest file read that Proxmox itself rejects as a malformed guest-agent reply (qemu-server 9.2.11+: "agent file-read: got invalid count" or "mismatch between returned count and buffer length") raises `GuestAgentTamperError` straight away, instead of being retried as a transient error for up to 10 minutes and then raising `httpx.HTTPStatusError`
+
+## 0.12.1
+
+- Security: the bundled provisioning scripts build `pve-qemu-kvm` `11.1.3-1+aisi4`, adding six upstream AHCI/IDE fixes to stock 11.1.3-1, among them a use-after-free when a guest ejects the AHCI controller during a read ([QEMU issue][qemu-4069]). Hosts built since stock 11.1.x reached `pve-no-subscription` skipped the patch and run stock QEMU. Rebuild existing hosts; new ones carry contract `aisi4`.
+
+[qemu-4069]: https://gitlab.com/qemu-project/qemu/-/work_items/4069
+
+## 0.12.0
 
 - Bundled EC2 provisioning (`userdata.sh`) waits before each reboot until the SSM agent has no commands running, instead of only for the GuardDuty agent. A reboot that cut short an SSM Distributor install (e.g. the Amazon Inspector SSM plugin) left the package recorded as installed on every host launched from an image of that host, though it never was. Such hosts now also drop the build host's SSM state, and any Distributor package not recorded as installed, the first time they boot.
 - Fix: `write_file` on Linux quotes the destination path in the script that reassembles a chunked write (contents over 40 KiB), so a path containing shell metacharacters (`$(...)`, `;`, quotes, spaces) is written as a file instead of being run as a command in the guest

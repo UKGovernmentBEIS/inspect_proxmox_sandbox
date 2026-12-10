@@ -30,6 +30,223 @@ def test_launch_contains_expected_imds_settings() -> None:
     ) in launch
 
 
+def test_password_fixup_reads_instance_id_without_imds() -> None:
+    # Hosts can be launched with the metadata endpoint disabled.
+    userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
+    script = _extract_heredoc(userdata, "FIXUP_PASSWORD")
+    unit = _extract_heredoc(userdata, "FIXUP_PASSWORD_UNIT")
+
+    assert "CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)" in script
+    assert "Before=pveproxy.service amazon-ssm-agent.service" in unit
+    assert "RequiredBy=pveproxy.service" in unit
+
+
+def _run_password_fixup(tmp_path: Path, asset_tag: str) -> subprocess.CompletedProcess:
+    userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
+    script = _extract_heredoc(userdata, "FIXUP_PASSWORD")
+    tag = tmp_path / "board_asset_tag"
+    tag.write_text(asset_tag + "\n")
+    root = tmp_path / "root"
+    root.mkdir(exist_ok=True)
+    script = script.replace("/sys/devices/virtual/dmi/id/board_asset_tag", str(tag))
+    script = script.replace("/root/", f"{root}/")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    for tool in ("chpasswd", "passwd"):
+        stub = bin_dir / tool
+        stub.write_text(f'#!/bin/bash\necho "{tool} $* $(cat)" >> {tmp_path}/calls\n')
+        stub.chmod(0o755)
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+
+
+def test_password_fixup_regenerates_password_for_new_instance(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "root-password").write_text("ami-password\n")
+    (root / ".last-instance-id").write_text("i-build\n")
+
+    result = _run_password_fixup(tmp_path, "i-new")
+
+    assert result.returncode == 0, result.stderr
+    password = (root / "root-password").read_text().strip()
+    assert password not in ("", "ami-password")
+    assert (root / ".last-instance-id").read_text() == "i-new\n"
+    assert (tmp_path / "calls").read_text() == f"chpasswd  root:{password}\n"
+
+
+def test_password_fixup_fails_closed_without_instance_id(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "root-password").write_text("ami-password\n")
+    (root / ".last-instance-id").write_text("i-build\n")
+
+    result = _run_password_fixup(tmp_path, "")
+
+    assert result.returncode != 0
+    assert not (root / "root-password").exists()
+    assert not (root / ".last-instance-id").exists()
+    assert (tmp_path / "calls").read_text().split() == ["passwd", "-l", "root"]
+
+
+# Each provisioner with the DMI file that tells one host from another: the EC2
+# instance-id, or the UUID virt-clone gives each clone of the template.
+CERTS_FIXUP_PROVISIONERS = [
+    (EC2_SCRIPTS / "userdata.sh", "/sys/devices/virtual/dmi/id/board_asset_tag"),
+    (VIRTUALIZED_SCRIPT, "/sys/devices/virtual/dmi/id/product_uuid"),
+]
+certs_fixup_provisioners = pytest.mark.parametrize(
+    ("provisioner", "host_id_file"), CERTS_FIXUP_PROVISIONERS
+)
+
+
+@certs_fixup_provisioners
+def test_certs_fixup_regenerates_secrets_before_signing_daemons(
+    provisioner: Path, host_id_file: str
+) -> None:
+    # The image ships one ticket-signing key, CSRF secret and CA; a fresh host must
+    # replace them before any daemon that signs with or rotates the key runs.
+    provisioning = provisioner.read_text()
+    script = _extract_heredoc(provisioning, "FIXUP_CERTS")
+    unit = _extract_heredoc(provisioning, "FIXUP_CERTS_UNIT")
+
+    assert f"CURRENT_ID=$(cat {host_id_file})" in script
+    for f in (
+        "/etc/pve/priv/authkey.key",
+        "/etc/pve/authkey.pub",
+        "/etc/pve/authkey.pub.old",
+        "/etc/pve/pve-www.key",
+        "/etc/pve/priv/pve-root-ca.key",
+        "/etc/pve/local/pve-ssl.key",
+    ):
+        assert f in script
+    settings = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line)
+    daemons = {"pvestatd.service", "pvedaemon.service", "pveproxy.service"}
+    assert daemons <= set(settings.get("Before", "").split())
+    assert "pveproxy.service" in settings.get("RequiredBy", "").split()
+    name = Path(settings["ExecStart"]).stem
+    assert f"cat > /etc/systemd/system/{name}.service << 'FIXUP_CERTS_UNIT'" in (
+        provisioning
+    )
+    assert f"systemctl enable {name}.service" in provisioning
+
+
+def _run_certs_fixup(
+    tmp_path: Path,
+    provisioner: Path,
+    host_id_file: str,
+    host_id: str,
+    saved_id: str | None,
+    pvecm_regenerates: bool,
+) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    script = _extract_heredoc(provisioner.read_text(), "FIXUP_CERTS")
+    tag = tmp_path / "host-id"
+    tag.write_text(host_id + "\n")
+    pve = tmp_path / "etc-pve"
+    (pve / "priv").mkdir(parents=True)
+    (pve / "local").mkdir(parents=True)
+    (pve / "priv" / "authkey.key").write_text("shared-key\n")
+    (pve / "authkey.pub").write_text("shared-pub\n")
+    (pve / "authkey.pub.old").write_text("shared-pub-old\n")
+    root = tmp_path / "root"
+    root.mkdir()
+    if saved_id is not None:
+        (root / ".last-certs-instance-id").write_text(saved_id + "\n")
+    assert host_id_file in script
+    script = script.replace(host_id_file, str(tag))
+    script = script.replace("/etc/pve", str(pve)).replace("/root/", f"{root}/")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Stub pvecm updatecerts: like the real one it only (re)creates a missing
+    # authkey.pub and never touches authkey.pub.old (the fixup's own rm does). A
+    # stuck updatecerts regenerates nothing but still exits 0 (the real one can
+    # give up waiting and do so), which must fail the fixup on a new instance.
+    if pvecm_regenerates:
+        pub = f"{pve}/authkey.pub"
+        body = (
+            f"#!/bin/bash\n"
+            f"[ -f {pub} ] || head -c16 /dev/urandom | base64 > {pub}\n"
+            f"exit 0\n"
+        )
+    else:
+        body = "#!/bin/bash\nexit 0\n"
+    stub = bin_dir / "pvecm"
+    stub.write_text(body)
+    stub.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+    return result, pve, root
+
+
+@certs_fixup_provisioners
+def test_certs_fixup_regenerates_on_new_instance(
+    tmp_path: Path, provisioner: Path, host_id_file: str
+) -> None:
+    result, pve, root = _run_certs_fixup(
+        tmp_path,
+        provisioner,
+        host_id_file,
+        "i-new",
+        saved_id="i-build",
+        pvecm_regenerates=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (pve / "authkey.pub").read_text().strip() != "shared-pub"
+    assert not (pve / "authkey.pub.old").exists()
+    assert (root / ".last-certs-instance-id").read_text().strip() == "i-new"
+
+
+@certs_fixup_provisioners
+def test_certs_fixup_fails_closed_when_key_not_regenerated(
+    tmp_path: Path, provisioner: Path, host_id_file: str
+) -> None:
+    result, pve, root = _run_certs_fixup(
+        tmp_path,
+        provisioner,
+        host_id_file,
+        "i-new",
+        saved_id="i-build",
+        pvecm_regenerates=False,
+    )
+
+    assert result.returncode != 0
+    # The marker is not stamped with the new id, so the next boot retries the regen
+    # instead of treating the host as already done with the image's shared key.
+    assert (root / ".last-certs-instance-id").read_text().strip() != "i-new"
+
+
+@certs_fixup_provisioners
+def test_certs_fixup_leaves_secrets_on_same_instance(
+    tmp_path: Path, provisioner: Path, host_id_file: str
+) -> None:
+    # A reboot of the same host must not churn the signing key, so authkey.pub.old
+    # (deleted only on a new host) survives.
+    result, pve, root = _run_certs_fixup(
+        tmp_path,
+        provisioner,
+        host_id_file,
+        "i-same",
+        saved_id="i-same",
+        pvecm_regenerates=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (pve / "authkey.pub.old").exists()
+
+
 @pytest.mark.parametrize(
     "provisioner",
     [
@@ -103,9 +320,10 @@ def test_host_guard_gates_api_and_guest_startup(provisioner: Path) -> None:
         "EGRESS_LOCKDOWN_UNIT",
         "EGRESS_LOCKDOWN_TIMER",
         "EGRESS_LOCKDOWN_HALT_UNIT",
+        "PVE_QEMU_PATCH",
     ],
 )
-def test_firewall_heredocs_identical(delimiter: str) -> None:
+def test_shared_heredocs_identical(delimiter: str) -> None:
     userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
     virtualized = VIRTUALIZED_SCRIPT.read_text()
 

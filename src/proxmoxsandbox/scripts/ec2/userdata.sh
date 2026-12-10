@@ -136,15 +136,17 @@ set -euxo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-PATCHED_VERSION="11.0.5-0+aisi1"
-PVE_QEMU_BASE_COMMIT="c3b7a675a52c11a1c4a5873ff2bd1696df7bf98c"
-QEMU_COMMIT="19def23adfcece2bc138cda371aa08299d574fe4"
-AHCI_FIX_COMMIT="a2fbf1785b7a464d61c0f60c4ad0a86d82925e5d"
+STOCK_VERSION="11.1.3-1"
+PVE_QEMU_BASE_COMMIT="ae7733cb6e3abe422144906f92a3b00387402672"
+QEMU_FIXES="d7f16bad8f0263ca01c1da61d5d69ee79fca837f a2fbf1785b7a464d61c0f60c4ad0a86d82925e5d 1332990194b53f5ca6a4fe7ac93cf4ad6eecfa9c 2713717148f538577e5f2a5d4d9dc272f7a8dc4b 795af987ce4cbac260582189cff2394a27eff7cb 5bdc12fed592a1673f64ca1e8243046632f83a26"
+PATCHED_VERSION="${STOCK_VERSION}+aisi6"
 BUILD_DIR="/root/pve-qemu-build"
 
+# Skip only on an exact match. A version comparison would skip whenever stock
+# outranks PATCHED_VERSION, whether or not stock carries QEMU_FIXES.
 INSTALLED_VERSION="$(dpkg-query --showformat '${Version}' --show pve-qemu-kvm)"
-if dpkg --compare-versions "$INSTALLED_VERSION" ge "$PATCHED_VERSION"; then
-    echo "pve-qemu-kvm $INSTALLED_VERSION already carries the backported fixes, nothing to do"
+if [ "$INSTALLED_VERSION" = "$PATCHED_VERSION" ]; then
+    echo "pve-qemu-kvm $PATCHED_VERSION already installed, nothing to do"
     exit 0
 fi
 
@@ -157,57 +159,30 @@ git clone https://git.proxmox.com/git/pve-qemu.git "$BUILD_DIR"
 cd "$BUILD_DIR"
 git checkout "$PVE_QEMU_BASE_COMMIT"
 sed -i 's|url = ../mirror_qemu|url = https://gitlab.com/qemu-project/qemu.git|' .gitmodules
-git update-index --cacheinfo "160000,$QEMU_COMMIT,qemu"
-sed -i -E '/^extra\/00(03|0[6-9]|1[1-9]|2[0-5])-/d' debian/patches/series
-patches="debian/patches/extra"
-git init -q /root/qemu-ahci-fix
-git -C /root/qemu-ahci-fix fetch -q --depth=3 \
-    https://gitlab.com/qemu-project/qemu.git "$AHCI_FIX_COMMIT"
-git -C /root/qemu-ahci-fix format-patch -1 --stdout --no-signature FETCH_HEAD~1 \
-    > "$patches/0027-hw-ide-ahci-refuse-a-PIO-transfer-with-no-command-he.patch"
-git -C /root/qemu-ahci-fix format-patch -1 --stdout --no-signature FETCH_HEAD \
-    > "$patches/0028-hw-ide-ahci-clear-cur_cmd-when-the-command-list-is-u.patch"
-rm -rf /root/qemu-ahci-fix
-
-anchor="extra/0026-hw-scsi-lsi53c895a-gracefully-handle-re-entrant-DMA.patch"
-grep -qxF "$anchor" debian/patches/series
-sed -i "\|^$anchor\$|a\\
-extra/0027-hw-ide-ahci-refuse-a-PIO-transfer-with-no-command-he.patch\\
-extra/0028-hw-ide-ahci-clear-cur_cmd-when-the-command-list-is-u.patch" debian/patches/series
 sed -i 's/clean -xdfi/clean -xdff/' Makefile
+git init -q /root/qemu-fixes
+for c in $QEMU_FIXES; do
+    git -C /root/qemu-fixes fetch -q --depth=2 https://gitlab.com/qemu-project/qemu.git "$c"
+    git -C /root/qemu-fixes format-patch -1 --stdout --no-signature "$c" \
+        > "debian/patches/extra/aisi-$c.patch"
+    echo "extra/aisi-$c.patch" >> debian/patches/series
+done
+rm -rf /root/qemu-fixes
+# 5bdc12fed592's context has master's ahci_reset_port(..., IDEResetKind kind); 11.1.3 lacks the argument
+sed -i 's/^ static void ahci_reset_port(AHCIState \*s, int port, IDEResetKind kind)$/ static void ahci_reset_port(AHCIState *s, int port)/' \
+    debian/patches/extra/aisi-5bdc12fed592a1673f64ca1e8243046632f83a26.patch
 
 mv debian/changelog debian/changelog.orig
-cat > debian/changelog <<'CHANGELOG_END'
-pve-qemu-kvm (11.0.5-0+aisi1) trixie; urgency=high
-
-  * rebase onto upstream QEMU 11.0.5, which carries the virtio-net RSC
-    fixes (CVE-2026-66900, CVE-2026-63321), the VAPIC fixes and the
-    io-channel-socket zero-length write fix (CVE-2026-84788); drop the
-    stable patches it already includes.
-  * backport the AHCI fixes refusing a PIO transfer with no command header
-    and clearing cur_cmd when the command list is unmapped (upstream qemu
-    commits d7f16bad8f and a2fbf1785b).
-
- -- AISI <coretech@dsit.gov.uk>  Wed, 30 Sep 2026 14:00:00 +0000
-
-pve-qemu-kvm (11.0.3-3+aisi2) trixie; urgency=high
-
-  * backport VAPIC region confinement, the matching MemoryRegion unref fix
-    and the io-channel-socket zero-length write fix (CVE-2026-84788) from
-    pve-qemu master, ahead of the official 11.1.1-1 release.
-
- -- AISI <coretech@dsit.gov.uk>  Wed, 30 Sep 2026 10:00:00 +0000
-
-pve-qemu-kvm (11.0.3-3+aisi1) trixie; urgency=high
-
-  * backport scsi-disk WRITE SAME out-of-bounds read fix and MODE SELECT
-    block size quirk from pve-qemu master (upstream qemu commits merged
-    2026-08-27), ahead of the official 11.1.1-1 release.
-
- -- AISI <coretech@dsit.gov.uk>  Thu, 17 Sep 2026 13:55:04 +0000
-
-CHANGELOG_END
-cat debian/changelog.orig >> debian/changelog
+{
+    echo "pve-qemu-kvm ($PATCHED_VERSION) trixie; urgency=high"
+    echo
+    echo "  * backport upstream qemu commits:"
+    for c in $QEMU_FIXES; do echo "    $c"; done
+    echo
+    echo " -- AISI <coretech@dsit.gov.uk>  $(date -R)"
+    echo
+    cat debian/changelog.orig
+} > debian/changelog
 rm debian/changelog.orig
 
 mk-build-deps -ir -t 'apt-get -o DPkg::Lock::Timeout=600 -y --no-install-recommends' debian/control
@@ -215,7 +190,7 @@ make deb
 
 dpkg -i "pve-qemu-kvm_${PATCHED_VERSION}_amd64.deb"
 apt-mark hold pve-qemu-kvm
-/usr/bin/qemu-system-x86_64 -M q35 -device scsi-hd,help | grep -F quirk_mode_page_set_block_size
+[ "$(dpkg-query --showformat '${Version}' --show pve-qemu-kvm)" = "$PATCHED_VERSION" ]
 
 apt-get -o DPkg::Lock::Timeout=600 -y purge pve-qemu-kvm-build-deps
 apt-get -o DPkg::Lock::Timeout=600 -y autoremove
@@ -286,7 +261,7 @@ STAMP=/usr/local/bin/inspect-proxmox-stamp-contract.sh
 cat > "$STAMP" << 'STAMP_CONTRACT'
 #!/bin/bash
 set -euo pipefail
-C=aisi3
+C=aisi6
 F=/usr/share/perl5/PVE/pvecfg.pm
 before=$(md5sum < "$F")
 sed -i -E "s/\.aisi[0-9]+//g
@@ -318,10 +293,7 @@ pvesh create /nodes/proxmox/network \
 grep -qxF 'source /etc/network/interfaces.d/*' /etc/network/interfaces.new \
     || sed -i '1s|^|source /etc/network/interfaces.d/*\n\n|' /etc/network/interfaces.new
 
-# NAT/FORWARD rules are applied at boot by proxmox-ami-fixup-nat.service below,
-# which resolves the management NIC name dynamically (it differs across EC2
-# instance families: enp39s0 on m8i, ens5 on m6i, etc., so it can't be baked
-# into the AMI).
+# NAT/FORWARD rules are applied at boot by proxmox-ami-fixup-nat.service below.
 echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/99-vm-nat.conf
 sysctl -w net.ipv4.ip_forward=1
 
@@ -363,15 +335,37 @@ FIXUP_HOSTNAME_UNIT
 cat > /usr/local/bin/proxmox-ami-fixup-certs.sh << 'FIXUP_CERTS'
 #!/bin/bash
 set -euo pipefail
-pvecm updatecerts --force
+# Regenerate the ticket-signing key, CSRF secret and cluster CA so hosts from one
+# AMI don't share them. New-instance detection and fail-closed as the password fixup.
+CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)
+SAVED_ID=$(cat /root/.last-certs-instance-id 2>/dev/null || true)
+if [ "$CURRENT_ID" != "$SAVED_ID" ]; then
+    BEFORE=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
+    # Delete authkey.pub.old too: backdated tickets signed with it are accepted for 2h.
+    rm -f /etc/pve/priv/authkey.key /etc/pve/authkey.pub /etc/pve/authkey.pub.old \
+          /etc/pve/pve-www.key \
+          /etc/pve/priv/pve-root-ca.key /etc/pve/pve-root-ca.pem /etc/pve/pve-root-ca.srl \
+          /etc/pve/local/pve-ssl.key /etc/pve/local/pve-ssl.pem
+    pvecm updatecerts --force
+    AFTER=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
+    # updatecerts can exit 0 without regenerating, so verify the key changed.
+    if [ -z "$AFTER" ] || [ "$AFTER" = "$BEFORE" ] || [ -e /etc/pve/authkey.pub.old ]; then
+        echo "ERROR: signing key was not regenerated" >&2
+        exit 1
+    fi
+    echo "$CURRENT_ID" > /root/.last-certs-instance-id
+else
+    pvecm updatecerts --force
+fi
 FIXUP_CERTS
 chmod +x /usr/local/bin/proxmox-ami-fixup-certs.sh
 
 cat > /etc/systemd/system/proxmox-ami-fixup-certs.service << 'FIXUP_CERTS_UNIT'
 [Unit]
-Description=Regenerate Proxmox SSL certs with current IP
+Description=Regenerate Proxmox SSL certs and per-host secrets on a new instance
 After=pve-cluster.service
-Before=pvedaemon.service pveproxy.service
+# Before pvestatd too: else it stores the AMI's key as authkey.pub.old.
+Before=pvestatd.service pvedaemon.service pveproxy.service
 
 [Service]
 Type=oneshot
@@ -380,14 +374,22 @@ RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
+RequiredBy=pveproxy.service
 FIXUP_CERTS_UNIT
 
 # Keyed on the EC2 instance-id, so every launch from an AMI gets its own password rather
 # than sharing the one set during the build run.
+# From DMI, not IMDS, which may be disabled
 cat > /usr/local/bin/proxmox-ami-fixup-password.sh << 'FIXUP_PASSWORD'
 #!/bin/bash
 set -euo pipefail
-CURRENT_ID=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/instance-id)
+# Fail closed: a host that can't regenerate its password must not keep the AMI's
+trap '[ $? -eq 0 ] || { rm -f /root/root-password /root/.last-instance-id; passwd -l root; }' EXIT
+CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)
+if [[ "$CURRENT_ID" != i-* ]]; then
+    echo "ERROR: no EC2 instance-id in DMI board_asset_tag (got '$CURRENT_ID'); not a Nitro instance?" >&2
+    exit 1
+fi
 SAVED_ID=$(cat /root/.last-instance-id 2>/dev/null || true)
 if [ "$CURRENT_ID" = "$SAVED_ID" ] && [ -s /root/root-password ]; then
     exit 0
@@ -404,9 +406,8 @@ chmod +x /usr/local/bin/proxmox-ami-fixup-password.sh
 cat > /etc/systemd/system/proxmox-ami-fixup-password.service << 'FIXUP_PASSWORD_UNIT'
 [Unit]
 Description=Regenerate root password when EC2 instance-id changes
-After=network-online.target
-Wants=network-online.target
-Before=pveproxy.service
+# Clients read /root/root-password over SSM as soon as the agent is up
+Before=pveproxy.service amazon-ssm-agent.service
 
 [Service]
 Type=oneshot
@@ -415,9 +416,9 @@ RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
+RequiredBy=pveproxy.service
 FIXUP_PASSWORD_UNIT
 
-# At boot, not baked in: the NIC name (enp39s0, ens5, ...) depends on instance family.
 cat > /usr/local/bin/proxmox-ami-fixup-nat.sh << 'FIXUP_NAT'
 #!/bin/bash
 set -euo pipefail
@@ -678,6 +679,21 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 FIXUP_FIREWALL_UNIT
+
+# Without IMDS, cloud-init falls back to DHCPv4 and DHCPv6 on the NIC, and
+# ifupdown blocks boot waiting for a DHCPv6 lease the VPC doesn't offer. So
+# cloud-init stays out of networking, and the NIC is eth0 on every instance type.
+echo 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX net.ifnames=0"' > /etc/default/grub.d/99-net-ifnames.cfg
+update-grub
+echo 'network: {config: disabled}' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+# The Ec2 datasource enables cloud-init's hotplug hook, which ignores
+# config: disabled and rewrites 50-cloud-init when an ENI is attached.
+echo 'updates: {network: {when: [boot-new-instance]}}' > /etc/cloud/cloud.cfg.d/99-disable-network-hotplug.cfg
+rm -f /etc/udev/rules.d/90-cloud-init-hook-hotplug.rules
+rm -f /etc/netplan/50-cloud-init.yaml
+# With no netplan config, networkd manages no links and this times out after 120s
+systemctl disable systemd-networkd-wait-online.service
+printf 'auto eth0\niface eth0 inet dhcp\n' > /etc/network/interfaces.d/50-cloud-init
 
 systemctl daemon-reload
 systemctl enable proxmox-ami-fixup-hostname.service
