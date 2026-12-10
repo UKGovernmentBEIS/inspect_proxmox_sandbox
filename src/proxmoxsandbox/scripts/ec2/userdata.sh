@@ -28,6 +28,66 @@ dpkg -i /tmp/amazon-ssm-agent.deb
 systemctl enable amazon-ssm-agent
 systemctl start amazon-ssm-agent
 
+# Rebooting mid SSM Distributor install wedges dpkg or leaves the agent's record of it wrong (#189)
+cat > /usr/local/sbin/wait-ssm-idle << 'WAITSSM'
+#!/bin/bash
+quiet=0
+for _ in $(seq 120); do
+    busy=$(grep -L '"DocumentType": "StartSession"' /var/lib/amazon/ssm/i-*/document/state/{pending,current}/* 2>/dev/null)
+    if [ -n "$busy" ]; then quiet=0; else quiet=$((quiet + 1)); fi
+    [ "$quiet" -ge 12 ] && exit 0
+    sleep 5
+done
+echo "SSM still busy after 10 min: $busy"
+WAITSSM
+# A false Installed from a cut-short install survives the reset below, so check dpkg too
+cat > /usr/local/sbin/check-ssm-packages << 'CHKSSM'
+#!/bin/bash
+rc=0
+for f in /var/lib/amazon/ssm/packages/*/installstate; do
+    [ -e "$f" ] || continue
+    p=$(basename "${f%/*}")
+    grep -qE '"state":8[,}]' "$f" || { echo "$p not Installed: $(cat "$f")"; rc=1; continue; }
+    case $p in
+        AmazonInspector2-InspectorSsmPluginLinux) d=inspectorssmplugin ;;
+        AmazonGuardDuty-RuntimeMonitoringSsmPlugin) d=amazon-guardduty-agent ;;
+        *) continue ;;
+    esac
+    [ "$(dpkg-query -W -f '${Status}' $d 2>/dev/null)" = "install ok installed" ] ||
+        { echo "$p recorded Installed, but dpkg lacks $d"; rc=1; }
+done
+exit $rc
+CHKSSM
+# First boot as a new instance: drop inherited SSM state and packages not Installed (8).
+# Instance-id from DMI, not IMDS or cloud-init, as the password fixup.
+cat > /usr/local/sbin/ssm-reset-inherited << 'SSMRESET'
+#!/bin/bash
+set -euo pipefail
+iid=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)
+[[ "$iid" == i-* ]] || { echo "no EC2 instance-id in DMI board_asset_tag (got '$iid')" >&2; exit 1; }
+[ "$iid" != "$(cat /root/.last-ssm-instance-id 2>/dev/null || true)" ] || exit 0
+cd /var/lib/amazon/ssm
+shopt -s nullglob
+for d in i-*; do [ "$d" = "$iid" ] || rm -rf "$d"; done
+for f in packages/*/installstate; do grep -qE '"state":8[,}]' "$f" || rm -rf "${f%/*}"; done
+echo "$iid" > /root/.last-ssm-instance-id
+SSMRESET
+chmod 755 /usr/local/sbin/wait-ssm-idle /usr/local/sbin/check-ssm-packages /usr/local/sbin/ssm-reset-inherited
+cat > /etc/systemd/system/ssm-reset-inherited.service << 'SSMRESET_UNIT'
+[Unit]
+Description=Drop SSM agent state inherited from the AMI's build host
+Before=amazon-ssm-agent.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ssm-reset-inherited
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+SSMRESET_UNIT
+systemctl enable ssm-reset-inherited.service
+# So the build host's own reboots don't reset it
+cat /sys/devices/virtual/dmi/id/board_asset_tag > /root/.last-ssm-instance-id
+
 cat > /usr/local/bin/eic_authorized_keys << 'EICSCRIPT'
 #!/bin/bash
 exec /usr/local/bin/call-ec2-hypervisor "latest/meta-data/managed-ssh-keys/active-keys/${1}/"
@@ -64,27 +124,7 @@ DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
 echo "grub-pc grub-pc/install_devices string /dev/nvme0n1" | debconf-set-selections
 DEBIAN_FRONTEND=noninteractive apt-get install -y proxmox-default-kernel
 
-# Rebooting mid-install wedges amazon-guardduty-agent at dpkg state `iF` (its postinst
-# `systemctl start` fails with reboot.target queued, and configure.sh is not idempotent),
-# which makes every later apt-get in stage 2 exit non-zero.
-echo "Waiting up to 3 min for amazon-guardduty-agent to install before reboot..."
-state=""
-for i in $(seq 1 36); do
-    state=$(dpkg-query -f '${Status}' -W amazon-guardduty-agent 2>/dev/null || true)
-    if [ "$state" = "install ok installed" ]; then
-        break
-    fi
-    # Short-circuit: after 30s, if there's no sign GuardDuty Runtime Monitoring
-    # is pushing the agent, stop waiting (saves ~2.5 min in accounts where it
-    # isn't enabled).
-    if [ "$i" -ge 6 ] && \
-       [ ! -d /var/lib/amazon/ssm/packages/AmazonGuardDuty-RuntimeMonitoringSsmPlugin ] && \
-       ! grep -qF AmazonGuardDuty /var/log/amazon/ssm/amazon-ssm-agent.log 2>/dev/null; then
-        break
-    fi
-    sleep 5
-done
-echo "  amazon-guardduty-agent state: ${state:-not present}; proceeding"
+/usr/local/sbin/wait-ssm-idle
 
 cat > /etc/systemd/system/proxmox-install-stage2.service << 'UNIT'
 [Unit]
@@ -799,6 +839,8 @@ while IFS= read -r userid; do
     done
 done
 
+/usr/local/sbin/wait-ssm-idle
+/usr/local/sbin/check-ssm-packages || { echo "PROXMOX INSTALL FAILED: SSM packages"; exit 1; }
 echo "PROXMOX INSTALL COMPLETE: $(pveversion)"
 
 # Final reboot: pvenetcommit.service will promote interfaces.new -> interfaces
