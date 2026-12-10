@@ -28,7 +28,7 @@ dpkg -i /tmp/amazon-ssm-agent.deb
 systemctl enable amazon-ssm-agent
 systemctl start amazon-ssm-agent
 
-# Rebooting mid SSM Distributor install wedges dpkg or records it as installed (#189)
+# Rebooting mid SSM Distributor install wedges dpkg or leaves the agent's record of it wrong (#189)
 cat > /usr/local/sbin/wait-ssm-idle << 'WAITSSM'
 #!/bin/bash
 quiet=0
@@ -41,27 +41,34 @@ done
 echo "SSM still busy after 10 min: $busy"
 WAITSSM
 # First boot as a new instance: drop inherited SSM state and packages not Installed (8).
-# A unit because a user-data bootcmd would replace a cloud.cfg.d one.
+# Instance-id from DMI, not IMDS or cloud-init, as the password fixup.
 cat > /usr/local/sbin/ssm-reset-inherited << 'SSMRESET'
 #!/bin/bash
-cd /var/lib/amazon/ssm || exit 0
-iid=$(cat /var/lib/cloud/data/instance-id) || exit 0
+set -euo pipefail
+iid=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)
+[[ "$iid" == i-* ]] || { echo "no EC2 instance-id in DMI board_asset_tag (got '$iid')" >&2; exit 1; }
+[ "$iid" != "$(cat /root/.last-ssm-instance-id 2>/dev/null || true)" ] || exit 0
+cd /var/lib/amazon/ssm
+shopt -s nullglob
 for d in i-*; do [ "$d" = "$iid" ] || rm -rf "$d"; done
-for f in packages/*/installstate; do grep -q '"state":8,' "$f" || rm -rf "${f%/*}"; done
+for f in packages/*/installstate; do grep -qE '"state":8[,}]' "$f" || rm -rf "${f%/*}"; done
+echo "$iid" > /root/.last-ssm-instance-id
 SSMRESET
 chmod 755 /usr/local/sbin/wait-ssm-idle /usr/local/sbin/ssm-reset-inherited
-cat > /etc/systemd/system/ssm-reset-inherited.service << 'UNIT'
+cat > /etc/systemd/system/ssm-reset-inherited.service << 'SSMRESET_UNIT'
 [Unit]
-After=cloud-init-local.service
+Description=Drop SSM agent state inherited from the AMI's build host
 Before=amazon-ssm-agent.service
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/cloud-init-per instance ssm-reset-inherited /usr/local/sbin/ssm-reset-inherited
+ExecStart=/usr/local/sbin/ssm-reset-inherited
+RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
-UNIT
+SSMRESET_UNIT
 systemctl enable ssm-reset-inherited.service
-cloud-init-per instance ssm-reset-inherited true
+# So the build host's own reboots don't reset it
+cat /sys/devices/virtual/dmi/id/board_asset_tag > /root/.last-ssm-instance-id
 
 cat > /usr/local/bin/eic_authorized_keys << 'EICSCRIPT'
 #!/bin/bash

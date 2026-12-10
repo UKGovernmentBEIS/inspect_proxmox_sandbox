@@ -561,3 +561,66 @@ print('UDP_AND_TCP_DNS_OK')
         self.assertNotEqual(result.returncode, 0)
         rules = self.ns("host", "iptables", "-t", "raw", "-S")
         self.assertNotIn("INSP-SANDBOX-HOST-LOCAL", rules)
+
+
+def _run_ssm_reset(tmp_path: Path, asset_tag: str) -> subprocess.CompletedProcess:
+    userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
+    script = _extract_heredoc(userdata, "SSMRESET")
+    tag = tmp_path / "board_asset_tag"
+    tag.write_text(asset_tag + "\n")
+    script = script.replace("/sys/devices/virtual/dmi/id/board_asset_tag", str(tag))
+    script = script.replace("/var/lib/amazon/ssm", str(tmp_path / "ssm"))
+    script = script.replace("/root/", f"{tmp_path}/root/")
+    return subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL
+    )
+
+
+def _inherited_ssm_state(tmp_path: Path) -> Path:
+    """The SSM state an image of build host i-build carries."""
+    ssm = tmp_path / "ssm"
+    (ssm / "i-build" / "document").mkdir(parents=True)
+    for name, state in (("GuardDuty", 8), ("Inspector", 7)):
+        package = ssm / "packages" / name
+        package.mkdir(parents=True)
+        (package / "installstate").write_text(
+            f'{{"name":"{name}","version":"1","state":{state},"retrycount":0}}'
+        )
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / ".last-ssm-instance-id").write_text("i-build\n")
+    return ssm
+
+
+def test_ssm_reset_keeps_only_installed_packages_on_a_new_instance(
+    tmp_path: Path,
+) -> None:
+    ssm = _inherited_ssm_state(tmp_path)
+
+    result = _run_ssm_reset(tmp_path, "i-new")
+
+    assert result.returncode == 0, result.stderr
+    assert sorted(p.name for p in ssm.iterdir()) == ["packages"]
+    assert [p.name for p in (ssm / "packages").iterdir()] == ["GuardDuty"]
+    assert (tmp_path / "root" / ".last-ssm-instance-id").read_text() == "i-new\n"
+
+
+def test_ssm_reset_leaves_the_build_host_alone(tmp_path: Path) -> None:
+    ssm = _inherited_ssm_state(tmp_path)
+
+    result = _run_ssm_reset(tmp_path, "i-build")
+
+    assert result.returncode == 0, result.stderr
+    assert (ssm / "i-build").is_dir()
+    assert sorted(p.name for p in (ssm / "packages").iterdir()) == [
+        "GuardDuty",
+        "Inspector",
+    ]
+
+
+def test_ssm_reset_runs_before_the_agent_and_without_imds() -> None:
+    userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
+    script = _extract_heredoc(userdata, "SSMRESET")
+    unit = _extract_heredoc(userdata, "SSMRESET_UNIT")
+
+    assert "iid=$(cat /sys/devices/virtual/dmi/id/board_asset_tag)" in script
+    assert "Before=amazon-ssm-agent.service" in unit
