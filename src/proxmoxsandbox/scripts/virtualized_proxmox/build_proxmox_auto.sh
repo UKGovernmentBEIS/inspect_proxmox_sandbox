@@ -14,7 +14,7 @@
 # ./vend.sh 1
 # The clones will be accessible on the host at ports 11001, 11002, etc.
 # Each clone will have a different root password, which is printed out by vend.sh,
-# and its own Proxmox ticket-signing key, CSRF secret and cluster CA.
+# and its own Proxmox ticket-signing key, CSRF secret, cluster CA and root SSH key.
 
 set -eu
 
@@ -196,7 +196,7 @@ export DEBIAN_FRONTEND=noninteractive
 STOCK_VERSION="11.1.3-1"
 PVE_QEMU_BASE_COMMIT="ae7733cb6e3abe422144906f92a3b00387402672"
 QEMU_FIXES="d7f16bad8f0263ca01c1da61d5d69ee79fca837f a2fbf1785b7a464d61c0f60c4ad0a86d82925e5d 1332990194b53f5ca6a4fe7ac93cf4ad6eecfa9c 2713717148f538577e5f2a5d4d9dc272f7a8dc4b 795af987ce4cbac260582189cff2394a27eff7cb 5bdc12fed592a1673f64ca1e8243046632f83a26"
-PATCHED_VERSION="${STOCK_VERSION}+aisi6"
+PATCHED_VERSION="${STOCK_VERSION}+aisi7"
 BUILD_DIR="/root/pve-qemu-build"
 
 # Skip only on an exact match. A version comparison would skip whenever stock
@@ -311,7 +311,7 @@ STAMP=/usr/local/bin/inspect-proxmox-stamp-contract.sh
 cat > "$STAMP" << 'STAMP_CONTRACT'
 #!/bin/bash
 set -euo pipefail
-C=aisi6
+C=aisi7
 F=/usr/share/perl5/PVE/pvecfg.pm
 before=$(md5sum < "$F")
 sed -i -E "s/\.aisi[0-9]+//g
@@ -537,8 +537,8 @@ EGRESS_LOCKDOWN_HALT_UNIT
 cat > /usr/local/bin/inspect-proxmox-regenerate-host-secrets.sh << 'FIXUP_CERTS'
 #!/bin/bash
 set -euo pipefail
-# Regenerate the ticket-signing key, CSRF secret and cluster CA so clones of the
-# template don't share them. virt-clone gives each clone its own DMI UUID.
+# Regenerate the ticket-signing key, CSRF secret, cluster CA and root's SSH key so
+# clones of the template don't share them. virt-clone gives each clone its own DMI UUID.
 CURRENT_ID=$(cat /sys/devices/virtual/dmi/id/product_uuid)
 SAVED_ID=$(cat /root/.last-certs-instance-id 2>/dev/null || true)
 [ "$CURRENT_ID" != "$SAVED_ID" ] || exit 0
@@ -547,12 +547,16 @@ BEFORE=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
 rm -f /etc/pve/priv/authkey.key /etc/pve/authkey.pub /etc/pve/authkey.pub.old \
       /etc/pve/pve-www.key \
       /etc/pve/priv/pve-root-ca.key /etc/pve/pve-root-ca.pem /etc/pve/pve-root-ca.srl \
-      /etc/pve/local/pve-ssl.key /etc/pve/local/pve-ssl.pem
+      /etc/pve/local/pve-ssl.key /etc/pve/local/pve-ssl.pem \
+      /root/.ssh/id_rsa /root/.ssh/id_rsa.pub
+# updatecerts keeps every key already authorized, so drop them before it adds the new one.
+: > /etc/pve/priv/authorized_keys
 pvecm updatecerts --force
 AFTER=$(sha256sum /etc/pve/authkey.pub 2>/dev/null | cut -d' ' -f1 || true)
-# updatecerts can exit 0 without regenerating, so verify the key changed.
-if [ -z "$AFTER" ] || [ "$AFTER" = "$BEFORE" ] || [ -e /etc/pve/authkey.pub.old ]; then
-    echo "ERROR: signing key was not regenerated" >&2
+# updatecerts can exit 0 without regenerating, so verify the keys changed.
+if [ -z "$AFTER" ] || [ "$AFTER" = "$BEFORE" ] || [ -e /etc/pve/authkey.pub.old ] \
+   || [ ! -s /root/.ssh/id_rsa.pub ]; then
+    echo "ERROR: signing key or root SSH key was not regenerated" >&2
     exit 1
 fi
 echo "$CURRENT_ID" > /root/.last-certs-instance-id
@@ -563,8 +567,9 @@ cat > /etc/systemd/system/inspect-proxmox-regenerate-host-secrets.service << 'FI
 [Unit]
 Description=Regenerate Proxmox per-host secrets on a new clone of the template
 After=pve-cluster.service
-# Before pvestatd too: else it stores the template's key as authkey.pub.old.
-Before=pvestatd.service pvedaemon.service pveproxy.service
+# Before pvestatd too: else it stores the template's key as authkey.pub.old. Before ssh:
+# else the template's authorized root key can log in.
+Before=pvestatd.service pvedaemon.service pveproxy.service ssh.service
 
 [Service]
 Type=oneshot

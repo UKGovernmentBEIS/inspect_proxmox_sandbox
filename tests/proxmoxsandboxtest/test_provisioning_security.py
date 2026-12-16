@@ -169,8 +169,9 @@ certs_fixup_provisioners = pytest.mark.parametrize(
 def test_certs_fixup_regenerates_secrets_before_signing_daemons(
     provisioner: Path, host_id_file: str
 ) -> None:
-    # The image ships one ticket-signing key, CSRF secret and CA; a fresh host must
-    # replace them before any daemon that signs with or rotates the key runs.
+    # The image ships one ticket-signing key, CSRF secret, CA and root SSH key; a
+    # fresh host must replace them before any daemon that signs with or rotates the
+    # key runs, and before sshd accepts the image's authorized root key.
     provisioning = provisioner.read_text()
     script = _extract_heredoc(provisioning, "FIXUP_CERTS")
     unit = _extract_heredoc(provisioning, "FIXUP_CERTS_UNIT")
@@ -183,10 +184,18 @@ def test_certs_fixup_regenerates_secrets_before_signing_daemons(
         "/etc/pve/pve-www.key",
         "/etc/pve/priv/pve-root-ca.key",
         "/etc/pve/local/pve-ssl.key",
+        "/root/.ssh/id_rsa",
+        "/root/.ssh/id_rsa.pub",
     ):
         assert f in script
+    assert ": > /etc/pve/priv/authorized_keys" in script
     settings = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line)
-    daemons = {"pvestatd.service", "pvedaemon.service", "pveproxy.service"}
+    daemons = {
+        "pvestatd.service",
+        "pvedaemon.service",
+        "pveproxy.service",
+        "ssh.service",
+    }
     assert daemons <= set(settings.get("Before", "").split())
     assert "pveproxy.service" in settings.get("RequiredBy", "").split()
     name = Path(settings["ExecStart"]).stem
@@ -202,7 +211,8 @@ def _run_certs_fixup(
     host_id_file: str,
     host_id: str,
     saved_id: str | None,
-    pvecm_regenerates: bool,
+    signing_key_regenerates: bool,
+    ssh_key_regenerates: bool,
 ) -> tuple[subprocess.CompletedProcess, Path, Path]:
     script = _extract_heredoc(provisioner.read_text(), "FIXUP_CERTS")
     tag = tmp_path / "host-id"
@@ -214,7 +224,12 @@ def _run_certs_fixup(
     (pve / "authkey.pub").write_text("shared-pub\n")
     (pve / "authkey.pub.old").write_text("shared-pub-old\n")
     root = tmp_path / "root"
-    root.mkdir()
+    (root / ".ssh").mkdir(parents=True)
+    (root / ".ssh" / "id_rsa").write_text("shared-ssh-key\n")
+    (root / ".ssh" / "id_rsa.pub").write_text("ssh-rsa SHARED root@proxmox\n")
+    (pve / "priv" / "authorized_keys").write_text(
+        "ssh-rsa SHARED root@proxmox\nssh-rsa SIBLING root@proxmox\n"
+    )
     if saved_id is not None:
         (root / ".last-certs-instance-id").write_text(saved_id + "\n")
     assert host_id_file in script
@@ -223,18 +238,26 @@ def _run_certs_fixup(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     # Stub pvecm updatecerts: like the real one it only (re)creates a missing
-    # authkey.pub and never touches authkey.pub.old (the fixup's own rm does). A
-    # stuck updatecerts regenerates nothing but still exits 0 (the real one can
-    # give up waiting and do so), which must fail the fixup on a new instance.
-    if pvecm_regenerates:
+    # authkey.pub or root SSH key pair, never touches authkey.pub.old (the fixup's
+    # own rm does), and adds root's public key to authorized_keys while keeping the
+    # keys already there. A stuck updatecerts regenerates nothing but still exits 0
+    # (the real one can give up waiting and do so), which must fail the fixup on a
+    # new instance.
+    body = "#!/bin/bash\n"
+    if signing_key_regenerates:
         pub = f"{pve}/authkey.pub"
-        body = (
-            f"#!/bin/bash\n"
-            f"[ -f {pub} ] || head -c16 /dev/urandom | base64 > {pub}\n"
-            f"exit 0\n"
+        body += f"[ -f {pub} ] || head -c16 /dev/urandom | base64 > {pub}\n"
+    if ssh_key_regenerates:
+        key = f"{root}/.ssh/id_rsa"
+        authorized = f"{pve}/priv/authorized_keys"
+        body += (
+            f"[ -f {key}.pub ] || {{ echo new-ssh-key > {key};"
+            f' echo "ssh-rsa $(head -c16 /dev/urandom | base64) root@proxmox"'
+            f" > {key}.pub; }}\n"
+            f'grep -qxF "$(cat {key}.pub)" {authorized}'
+            f" || cat {key}.pub >> {authorized}\n"
         )
-    else:
-        body = "#!/bin/bash\nexit 0\n"
+    body += "exit 0\n"
     stub = bin_dir / "pvecm"
     stub.write_text(body)
     stub.chmod(0o755)
@@ -258,12 +281,18 @@ def test_certs_fixup_regenerates_on_new_instance(
         host_id_file,
         "i-new",
         saved_id="i-build",
-        pvecm_regenerates=True,
+        signing_key_regenerates=True,
+        ssh_key_regenerates=True,
     )
 
     assert result.returncode == 0, result.stderr
     assert (pve / "authkey.pub").read_text().strip() != "shared-pub"
     assert not (pve / "authkey.pub.old").exists()
+    new_ssh_pub = (root / ".ssh" / "id_rsa.pub").read_text()
+    assert new_ssh_pub != "ssh-rsa SHARED root@proxmox\n"
+    # Only this host's own key is authorized: not the image's, nor any a sibling
+    # host from the same image added.
+    assert (pve / "priv" / "authorized_keys").read_text() == new_ssh_pub
     assert (root / ".last-certs-instance-id").read_text().strip() == "i-new"
 
 
@@ -277,13 +306,34 @@ def test_certs_fixup_fails_closed_when_key_not_regenerated(
         host_id_file,
         "i-new",
         saved_id="i-build",
-        pvecm_regenerates=False,
+        signing_key_regenerates=False,
+        ssh_key_regenerates=False,
     )
 
     assert result.returncode != 0
     # The marker is not stamped with the new id, so the next boot retries the regen
     # instead of treating the host as already done with the image's shared key.
     assert (root / ".last-certs-instance-id").read_text().strip() != "i-new"
+
+
+@certs_fixup_provisioners
+def test_certs_fixup_fails_closed_when_ssh_key_not_regenerated(
+    tmp_path: Path, provisioner: Path, host_id_file: str
+) -> None:
+    result, pve, root = _run_certs_fixup(
+        tmp_path,
+        provisioner,
+        host_id_file,
+        "i-new",
+        saved_id="i-build",
+        signing_key_regenerates=True,
+        ssh_key_regenerates=False,
+    )
+
+    assert result.returncode != 0
+    assert (root / ".last-certs-instance-id").read_text().strip() != "i-new"
+    # Root SSH login with the image's key is no longer authorized.
+    assert "SHARED" not in (pve / "priv" / "authorized_keys").read_text()
 
 
 @certs_fixup_provisioners
@@ -298,11 +348,16 @@ def test_certs_fixup_leaves_secrets_on_same_instance(
         host_id_file,
         "i-same",
         saved_id="i-same",
-        pvecm_regenerates=True,
+        signing_key_regenerates=True,
+        ssh_key_regenerates=True,
     )
 
     assert result.returncode == 0, result.stderr
     assert (pve / "authkey.pub.old").exists()
+    assert (root / ".ssh" / "id_rsa").read_text() == "shared-ssh-key\n"
+    assert (pve / "priv" / "authorized_keys").read_text() == (
+        "ssh-rsa SHARED root@proxmox\nssh-rsa SIBLING root@proxmox\n"
+    )
 
 
 @pytest.mark.parametrize(
