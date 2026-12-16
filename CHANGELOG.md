@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: on an EC2 Proxmox host launched with instance metadata disabled, `cloudwatch-otel-apply.service` no longer fails at every boot. It logs that the metadata endpoint did not answer and exits 0, so `systemctl --failed` is empty. The host does not send CloudWatch metrics, as before. Rebuild the AMI to pick this up.
+
 ## 0.13.2
 
 - Security: a Proxmox host now regenerates its ticket-signing key, CSRF secret and cluster CA on first boot, so EC2 hosts launched from one AMI, and VMs vended from one `build_proxmox_auto.sh` template, no longer share them. Before this, root on one host could forge a `root@pam` ticket that any sibling host from the same image accepted, bypassing the per-host root password. A host that cannot regenerate the signing key does not start `pveproxy`. Rebuild the AMI or the `proxmox-auto` template to pick this up. New hosts carry contract `aisi6`, and their `pve-qemu-kvm` is `11.1.3-1+aisi6` with the same patches as `+aisi5`.

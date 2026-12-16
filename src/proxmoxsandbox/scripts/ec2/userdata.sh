@@ -753,7 +753,11 @@ printf 'opentelemetry: cloudwatch-otel\n\tserver 127.0.0.1\n\tport 4318\n\totel-
 cat > /usr/local/bin/cloudwatch-otel-apply.sh << 'OTELAPPLY'
 #!/bin/bash
 set -euo pipefail
-REGION=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/placement/region)
+# The agent gets its credentials from IMDS too, so metrics cannot work without it
+REGION=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/placement/region) || {
+    echo "instance metadata did not answer (curl exit $?): CloudWatch metrics not configured"
+    exit 0
+}
 echo "AWS_REGION=${REGION}" > /etc/default/amazon-cloudwatch-agent-otel
 # Absent Name tag -> no Name label; instance-id still identifies the box.
 NAME=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/tags/instance/Name 2>/dev/null || true)
