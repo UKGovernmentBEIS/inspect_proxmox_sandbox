@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.3
+
+- Security: a Proxmox host now regenerates root's SSH key pair on first boot and empties `/root/.ssh/authorized_keys` apart from the new key, so EC2 hosts launched from one AMI, and VMs vended from one `build_proxmox_auto.sh` template, no longer share `/root/.ssh/id_rsa` or authorize each other's root key. Before this, an image that still held its build host's key let root on one host log in as root on any sibling it could reach on port 22. The regeneration runs before `sshd` starts, and a host that cannot regenerate the key does not start `pveproxy`. Rebuild the AMI or the `proxmox-auto` template to pick this up. New hosts carry contract `aisi7`, and their `pve-qemu-kvm` is `11.1.3-1+aisi7` with the same patches as `+aisi6`.
+
 ## 0.13.2
 
 - Security: a Proxmox host now regenerates its ticket-signing key, CSRF secret and cluster CA on first boot, so EC2 hosts launched from one AMI, and VMs vended from one `build_proxmox_auto.sh` template, no longer share them. Before this, root on one host could forge a `root@pam` ticket that any sibling host from the same image accepted, bypassing the per-host root password. A host that cannot regenerate the signing key does not start `pveproxy`. Rebuild the AMI or the `proxmox-auto` template to pick this up. New hosts carry contract `aisi6`, and their `pve-qemu-kvm` is `11.1.3-1+aisi6` with the same patches as `+aisi5`.
