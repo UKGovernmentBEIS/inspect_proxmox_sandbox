@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fix: on an EC2 Proxmox host launched with instance metadata disabled, `cloudwatch-otel-apply.service` no longer fails at every boot. It logs that the metadata endpoint did not answer and exits 0, so `systemctl --failed` is empty. The host does not send CloudWatch metrics, as before. Rebuild the AMI to pick this up.
+- Fix: on an EC2 Proxmox host launched with instance metadata disabled, `cloudwatch-otel-apply.service` no longer fails at every boot. It logs that the metadata endpoint refused the request (curl exit 22) and exits 0, so `systemctl --failed` is empty. Any other failure to reach the endpoint still fails the unit. The host does not send CloudWatch metrics, as before. Rebuild the AMI to pick this up.
 
 ## 0.13.3
 

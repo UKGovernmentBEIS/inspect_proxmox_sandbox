@@ -759,9 +759,17 @@ printf 'opentelemetry: cloudwatch-otel\n\tserver 127.0.0.1\n\tport 4318\n\totel-
 cat > /usr/local/bin/cloudwatch-otel-apply.sh << 'OTELAPPLY'
 #!/bin/bash
 set -euo pipefail
-# The agent gets its credentials from IMDS too, so metrics cannot work without it
+# curl -f exits 22 on the 403 a disabled metadata endpoint returns. The agent gets its
+# credentials from IMDS too, so metrics cannot work there and the unit succeeds without
+# them. Any other exit (no route, timeout) is a fault on a host that should have
+# metrics, so the unit fails.
 REGION=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/placement/region) || {
-    echo "instance metadata did not answer (curl exit $?): CloudWatch metrics not configured"
+    rc=$?
+    if [ "$rc" -ne 22 ]; then
+        echo "instance metadata request failed (curl exit $rc)" >&2
+        exit "$rc"
+    fi
+    echo "instance metadata refused the request (curl exit 22): CloudWatch metrics not configured"
     exit 0
 }
 echo "AWS_REGION=${REGION}" > /etc/default/amazon-cloudwatch-agent-otel

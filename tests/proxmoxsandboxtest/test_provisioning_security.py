@@ -128,9 +128,19 @@ def test_otel_apply_succeeds_without_starting_agent_when_imds_disabled(
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == (
-        "instance metadata did not answer (curl exit 22):"
+        "instance metadata refused the request (curl exit 22):"
         " CloudWatch metrics not configured\n"
     )
+    assert not (tmp_path / "agent-env").exists()
+    assert not (tmp_path / "ctl-calls").exists()
+
+
+def test_otel_apply_fails_when_imds_unreachable(tmp_path: Path) -> None:
+    # curl exit 7: no route to the endpoint, which is a fault, not a disabled endpoint.
+    result = _run_otel_apply(tmp_path, "exit 7")
+
+    assert result.returncode == 7
+    assert result.stderr == "instance metadata request failed (curl exit 7)\n"
     assert not (tmp_path / "agent-env").exists()
     assert not (tmp_path / "ctl-calls").exists()
 
