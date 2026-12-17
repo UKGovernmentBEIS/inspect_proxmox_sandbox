@@ -136,7 +136,7 @@ def test_otel_apply_succeeds_without_starting_agent_when_imds_disabled(
 
 
 def test_otel_apply_fails_when_imds_unreachable(tmp_path: Path) -> None:
-    # curl exit 7: no route to the endpoint, which is a fault, not a disabled endpoint.
+    # curl exit 7: no route to the endpoint
     result = _run_otel_apply(tmp_path, "exit 7")
 
     assert result.returncode == 7

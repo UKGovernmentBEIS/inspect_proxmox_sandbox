@@ -759,10 +759,8 @@ printf 'opentelemetry: cloudwatch-otel\n\tserver 127.0.0.1\n\tport 4318\n\totel-
 cat > /usr/local/bin/cloudwatch-otel-apply.sh << 'OTELAPPLY'
 #!/bin/bash
 set -euo pipefail
-# curl -f exits 22 on the 403 a disabled metadata endpoint returns. The agent gets its
-# credentials from IMDS too, so metrics cannot work there and the unit succeeds without
-# them. Any other exit (no route, timeout) is a fault on a host that should have
-# metrics, so the unit fails.
+# curl -f exits 22 on the 403 a disabled metadata endpoint returns. The agent needs IMDS for
+# its credentials too, so there is nothing to configure. Any other exit is a fault.
 REGION=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/placement/region) || {
     rc=$?
     if [ "$rc" -ne 22 ]; then
