@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: on an EC2 Proxmox host launched with instance metadata disabled, `cloudwatch-otel-apply.service` no longer fails at every boot. When the metadata endpoint answers 403 it logs that metadata is turned off and exits 0, so `systemctl --failed` is empty. Any other failure to reach the endpoint, including a 503, still fails the unit. The host does not send CloudWatch metrics, as before. Rebuild the AMI to pick this up.
+
 ## 0.13.3
 
 - Security: a Proxmox host now regenerates root's SSH key pair on first boot and empties `/root/.ssh/authorized_keys` apart from the new key, so EC2 hosts launched from one AMI, and VMs vended from one `build_proxmox_auto.sh` template, no longer share `/root/.ssh/id_rsa` or authorize each other's root key. Before this, an image that still held its build host's key let root on one host log in as root on any sibling it could reach on port 22. The regeneration runs before `sshd` starts, and a host that cannot regenerate the key does not start `pveproxy`. Rebuild the AMI or the `proxmox-auto` template to pick this up. New hosts carry contract `aisi7`, and their `pve-qemu-kvm` is `11.1.3-1+aisi7` with the same patches as `+aisi6`.

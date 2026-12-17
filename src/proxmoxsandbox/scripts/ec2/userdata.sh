@@ -74,9 +74,7 @@ for i in $(seq 1 36); do
     if [ "$state" = "install ok installed" ]; then
         break
     fi
-    # Short-circuit: after 30s, if there's no sign GuardDuty Runtime Monitoring
-    # is pushing the agent, stop waiting (saves ~2.5 min in accounts where it
-    # isn't enabled).
+    # After 30s with no sign of GuardDuty Runtime Monitoring, stop waiting
     if [ "$i" -ge 6 ] && \
        [ ! -d /var/lib/amazon/ssm/packages/AmazonGuardDuty-RuntimeMonitoringSsmPlugin ] && \
        ! grep -qF AmazonGuardDuty /var/log/amazon/ssm/amazon-ssm-agent.log 2>/dev/null; then
@@ -192,8 +190,7 @@ update-grub
 # dnsmasq: needed for SDN DHCP/IPAM; disable the system service (PVE manages per-zone instances)
 DEBIAN_FRONTEND=noninteractive apt-get install -y dnsmasq patch jq
 systemctl disable --now dnsmasq
-# frr: needed for SDN routing (EVPN/OSPF zones); installed with proxmox-ve but not enabled.
-# Not needed for simple zones (the default), only for EVPN/OSPF.
+# frr is only needed for EVPN/OSPF SDN zones, not simple ones
 # systemctl enable frr
 
 cat << 'EOFPATCH' | patch /usr/share/perl5/PVE/Network/SDN/Subnets.pm
@@ -697,8 +694,7 @@ systemctl enable inspect-proxmox-egress-lockdown.service
 systemctl enable inspect-proxmox-egress-lockdown.timer
 
 # pvestatd -> localhost CloudWatch agent -> CloudWatch OTLP, SigV4-signed with the instance
-# role (403s harmlessly without cloudwatch:PutMetricData). The build only stages files; the
-# agent is configured and started at first boot, so the endpoint is never tested here.
+# role (403s harmlessly without cloudwatch:PutMetricData). Configured at boot, not here.
 # cumulativetodelta is required: PVE emits cumulative sums without StartTimeUnixNano.
 # The instance Name comes from IMDS via OTEL_RESOURCE_ATTRIBUTES and resourcedetection's env
 # detector (the launcher must enable InstanceMetadataTags). Do NOT use the ec2 detector's
@@ -759,7 +755,15 @@ printf 'opentelemetry: cloudwatch-otel\n\tserver 127.0.0.1\n\tport 4318\n\totel-
 cat > /usr/local/bin/cloudwatch-otel-apply.sh << 'OTELAPPLY'
 #!/bin/bash
 set -euo pipefail
-REGION=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/placement/region)
+# 403 is IMDS turned off (the agent needs it for credentials anyway); curl -f's 22 covers 503 too
+REGION=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/placement/region) || {
+    rc=$?
+    s=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+        http://169.254.169.254/latest/api/token || true)
+    [ "$s" = 403 ] || { echo "instance metadata request failed (curl exit $rc, token request HTTP $s)" >&2; exit "$rc"; }
+    echo "instance metadata is turned off (HTTP 403): CloudWatch agent not reconfigured for this boot"
+    exit 0
+}
 echo "AWS_REGION=${REGION}" > /etc/default/amazon-cloudwatch-agent-otel
 # Absent Name tag -> no Name label; instance-id still identifies the box.
 NAME=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/tags/instance/Name 2>/dev/null || true)
@@ -807,8 +811,7 @@ done
 
 echo "PROXMOX INSTALL COMPLETE: $(pveversion)"
 
-# Final reboot: pvenetcommit.service will promote interfaces.new -> interfaces
-# and ifreload will bring up vmbr0 cleanly before networking.service runs.
+# pvenetcommit.service promotes interfaces.new on this reboot
 echo "Stage 2 complete. Rebooting to apply network config..."
 systemctl reboot
 STAGE2

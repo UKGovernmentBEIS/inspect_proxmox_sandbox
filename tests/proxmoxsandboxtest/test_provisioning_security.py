@@ -96,6 +96,102 @@ def test_password_fixup_fails_closed_without_instance_id(tmp_path: Path) -> None
     assert (tmp_path / "calls").read_text().split() == ["passwd", "-l", "root"]
 
 
+def _run_otel_apply(
+    tmp_path: Path, imds_stub: str, token_status: str = "200"
+) -> subprocess.CompletedProcess:
+    """token_status is the HTTP status the script's own curl prints."""
+    userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
+    script = _extract_heredoc(userdata, "OTELAPPLY")
+    imds = tmp_path / "call-ec2-hypervisor"
+    imds.write_text(f"#!/bin/bash\n{imds_stub}\n")
+    imds.chmod(0o755)
+    ctl = tmp_path / "amazon-cloudwatch-agent-ctl"
+    ctl.write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/ctl-calls\n')
+    ctl.chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl = bin_dir / "curl"
+    curl.write_text(
+        f'#!/bin/bash\necho "$*" >> {tmp_path}/curl-calls\nprintf {token_status}\n'
+    )
+    curl.chmod(0o755)
+    script = script.replace("/usr/local/bin/call-ec2-hypervisor", str(imds))
+    script = script.replace(
+        "/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl", str(ctl)
+    )
+    script = script.replace(
+        "/etc/default/amazon-cloudwatch-agent-otel", f"{tmp_path}/agent-env"
+    )
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+
+
+def test_otel_apply_succeeds_without_starting_agent_when_imds_turned_off(
+    tmp_path: Path,
+) -> None:
+    result = _run_otel_apply(tmp_path, "exit 22", token_status="403")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "instance metadata is turned off (HTTP 403):"
+        " CloudWatch agent not reconfigured for this boot\n"
+    )
+    assert (tmp_path / "curl-calls").read_text() == (
+        "-s -o /dev/null -w %{http_code} -X PUT"
+        " -H X-aws-ec2-metadata-token-ttl-seconds: 60"
+        " http://169.254.169.254/latest/api/token\n"
+    )
+    assert not (tmp_path / "agent-env").exists()
+    assert not (tmp_path / "ctl-calls").exists()
+
+
+def test_otel_apply_fails_when_imds_throttles(tmp_path: Path) -> None:
+    result = _run_otel_apply(tmp_path, "exit 22", token_status="503")
+
+    assert result.returncode == 22
+    assert result.stderr == (
+        "instance metadata request failed (curl exit 22, token request HTTP 503)\n"
+    )
+    assert not (tmp_path / "agent-env").exists()
+    assert not (tmp_path / "ctl-calls").exists()
+
+
+def test_otel_apply_fails_when_imds_unreachable(tmp_path: Path) -> None:
+    # curl prints 000 for the status when it cannot connect
+    result = _run_otel_apply(tmp_path, "exit 7", token_status="000")
+
+    assert result.returncode == 7
+    assert result.stderr == (
+        "instance metadata request failed (curl exit 7, token request HTTP 000)\n"
+    )
+    assert not (tmp_path / "agent-env").exists()
+    assert not (tmp_path / "ctl-calls").exists()
+
+
+def test_otel_apply_configures_agent_with_region_and_name_from_imds(
+    tmp_path: Path,
+) -> None:
+    result = _run_otel_apply(
+        tmp_path,
+        'case "$1" in */region) echo eu-west-2 ;; */Name) echo my-host ;; esac',
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "agent-env").read_text() == (
+        "AWS_REGION=eu-west-2\nOTEL_RESOURCE_ATTRIBUTES=ec2.tag.Name=my-host\n"
+    )
+    assert (tmp_path / "ctl-calls").read_text() == (
+        "-a fetch-config -c file:/opt/aws/amazon-cloudwatch-agent/etc/cw-base.json\n"
+        "-a append-config"
+        " -c file:/opt/aws/amazon-cloudwatch-agent/etc/otel-metrics.yaml -s\n"
+    )
+
+
 # Each provisioner with the DMI file that tells one host from another: the EC2
 # instance-id, or the UUID virt-clone gives each clone of the template.
 CERTS_FIXUP_PROVISIONERS = [

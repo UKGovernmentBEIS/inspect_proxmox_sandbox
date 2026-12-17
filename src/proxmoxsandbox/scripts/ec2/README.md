@@ -138,6 +138,10 @@ metrics to CloudWatch using OpenTelemetry.
 accepted. Without it the agent still runs, but the endpoint returns 403 —
 harmless, you just get no metrics.
 
+**Instance metadata disabled**: a host launched with `HttpEndpoint=disabled` does
+not send metrics. The agent takes its region and its instance-role credentials from
+the metadata endpoint.
+
 **Per-instance `Name` dimension**: every datapoint is labelled with the EC2
 instance-id. It is additionally labelled with the instance `Name` tag **only if
 the launcher enables instance metadata tags**. Like the hostname and root
