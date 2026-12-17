@@ -759,16 +759,20 @@ printf 'opentelemetry: cloudwatch-otel\n\tserver 127.0.0.1\n\tport 4318\n\totel-
 cat > /usr/local/bin/cloudwatch-otel-apply.sh << 'OTELAPPLY'
 #!/bin/bash
 set -euo pipefail
-# curl -f exits 22 on the 403 a disabled metadata endpoint returns. The agent needs IMDS for
-# its credentials too, so there is nothing to configure. Any other exit is a fault.
+# IMDS answers 403 when it is turned off, and the agent needs it for credentials too, so there
+# is nothing to do. curl -f exits 22 on any 4xx/5xx, including 503s worth failing on, so ask
+# for the status code.
 REGION=$(/usr/local/bin/call-ec2-hypervisor latest/meta-data/placement/region) || {
     rc=$?
-    if [ "$rc" -ne 22 ]; then
-        echo "instance metadata request failed (curl exit $rc)" >&2
-        exit "$rc"
+    status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+        -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+        http://169.254.169.254/latest/api/token || true)
+    if [ "$status" = 403 ]; then
+        echo "instance metadata is turned off (HTTP 403): CloudWatch agent not reconfigured for this boot"
+        exit 0
     fi
-    echo "instance metadata refused the request (curl exit 22): CloudWatch metrics not configured"
-    exit 0
+    echo "instance metadata request failed (curl exit $rc, token request HTTP ${status})" >&2
+    exit "$rc"
 }
 echo "AWS_REGION=${REGION}" > /etc/default/amazon-cloudwatch-agent-otel
 # Absent Name tag -> no Name label; instance-id still identifies the box.

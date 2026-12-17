@@ -96,7 +96,10 @@ def test_password_fixup_fails_closed_without_instance_id(tmp_path: Path) -> None
     assert (tmp_path / "calls").read_text().split() == ["passwd", "-l", "root"]
 
 
-def _run_otel_apply(tmp_path: Path, imds_stub: str) -> subprocess.CompletedProcess:
+def _run_otel_apply(
+    tmp_path: Path, imds_stub: str, token_status: str = "200"
+) -> subprocess.CompletedProcess:
+    """token_status is the HTTP status the script's own curl prints."""
     userdata = (EC2_SCRIPTS / "userdata.sh").read_text()
     script = _extract_heredoc(userdata, "OTELAPPLY")
     imds = tmp_path / "call-ec2-hypervisor"
@@ -105,6 +108,13 @@ def _run_otel_apply(tmp_path: Path, imds_stub: str) -> subprocess.CompletedProce
     ctl = tmp_path / "amazon-cloudwatch-agent-ctl"
     ctl.write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/ctl-calls\n')
     ctl.chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl = bin_dir / "curl"
+    curl.write_text(
+        f'#!/bin/bash\necho "$*" >> {tmp_path}/curl-calls\nprintf {token_status}\n'
+    )
+    curl.chmod(0o755)
     script = script.replace("/usr/local/bin/call-ec2-hypervisor", str(imds))
     script = script.replace(
         "/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl", str(ctl)
@@ -117,30 +127,48 @@ def _run_otel_apply(tmp_path: Path, imds_stub: str) -> subprocess.CompletedProce
         capture_output=True,
         text=True,
         stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
     )
 
 
-def test_otel_apply_succeeds_without_starting_agent_when_imds_disabled(
+def test_otel_apply_succeeds_without_starting_agent_when_imds_turned_off(
     tmp_path: Path,
 ) -> None:
-    # curl -f exits 22 on the 403 a disabled metadata endpoint returns.
-    result = _run_otel_apply(tmp_path, "exit 22")
+    result = _run_otel_apply(tmp_path, "exit 22", token_status="403")
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == (
-        "instance metadata refused the request (curl exit 22):"
-        " CloudWatch metrics not configured\n"
+        "instance metadata is turned off (HTTP 403):"
+        " CloudWatch agent not reconfigured for this boot\n"
+    )
+    assert (tmp_path / "curl-calls").read_text() == (
+        "-s -o /dev/null -w %{http_code} -X PUT"
+        " -H X-aws-ec2-metadata-token-ttl-seconds: 60"
+        " http://169.254.169.254/latest/api/token\n"
+    )
+    assert not (tmp_path / "agent-env").exists()
+    assert not (tmp_path / "ctl-calls").exists()
+
+
+def test_otel_apply_fails_when_imds_throttles(tmp_path: Path) -> None:
+    result = _run_otel_apply(tmp_path, "exit 22", token_status="503")
+
+    assert result.returncode == 22
+    assert result.stderr == (
+        "instance metadata request failed (curl exit 22, token request HTTP 503)\n"
     )
     assert not (tmp_path / "agent-env").exists()
     assert not (tmp_path / "ctl-calls").exists()
 
 
 def test_otel_apply_fails_when_imds_unreachable(tmp_path: Path) -> None:
-    # curl exit 7: no route to the endpoint
-    result = _run_otel_apply(tmp_path, "exit 7")
+    # curl prints 000 for the status when it cannot connect
+    result = _run_otel_apply(tmp_path, "exit 7", token_status="000")
 
     assert result.returncode == 7
-    assert result.stderr == "instance metadata request failed (curl exit 7)\n"
+    assert result.stderr == (
+        "instance metadata request failed (curl exit 7, token request HTTP 000)\n"
+    )
     assert not (tmp_path / "agent-env").exists()
     assert not (tmp_path / "ctl-calls").exists()
 
